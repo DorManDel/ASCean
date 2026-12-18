@@ -1,181 +1,545 @@
-import type { Vec3, Fish, Snapshot, ExperimentDefinition, UserCommand, Action, SimulationEvent, Parameters, Habitat } from './contracts';
-import { BOUNDS, DT, ZERO, add, sub, scale, length, unit, distance, turn, clamp, segmentDistance, vision, policy, sampleWater } from './models';
-export function requireValue(ok: unknown,message: string): asserts ok { if(!ok) throw Error(message); }
-const integer=(n:number,min=0,max=Number.MAX_SAFE_INTEGER)=>Number.isSafeInteger(n)&&n>=min&&n<=max;
-const finite=(n:number,min:number,max:number)=>Number.isFinite(n)&&n>=min&&n<=max;
-export function validatePosition(p: Vec3,margin=0) {
-  requireValue(p&&(['x','y','z'] as const).every(a=>finite(p[a],margin,BOUNDS[a]-margin)),'Position outside experimental tank');
+// LivingWorld: the single authoritative owner of Living Ocean state.
+//
+// Everything that affects the future (entities, clocks, PRNG, ID allocator, logs)
+// lives in one plain Snapshot object. Callers only ever receive detached copies.
+// One step() advances one fixed tick in this order:
+//   1. sense    – every fish samples vision from the same start-of-tick state
+//   2. decide   – rule policy picks a goal from its own observations only
+//   3. swim     – bounded turn and acceleration toward the desired direction
+//   4. move     – add water current, clamp to the tank, stop on swept contact
+//   5. ingest   – move eligible food mass into the gut (no digestion)
+//   6. observe  – every 10 ticks, record a bounded observation sample
+// Steps 2–6 run fish by fish in stable array order, so later fish see earlier
+// fish's new positions during contact checks. This order is part of replay.
+import type { Vec3, Fish, Food, Snapshot, ExperimentDefinition, UserCommand, Action, SimulationEvent, Parameters, Habitat } from './contracts';
+import {
+  BOUNDS, DT, ZERO, add, sub, scale, length, unit, distance, turn, clamp, segmentDistance,
+  vision, policy, sampleWater, type Intent,
+} from './models';
+
+// Instrument limits and fixture constants. Illustrative, not biological values.
+const FISH_RADIUS_CM = 6;
+/** Two fish bodies touch when their centres are closer than this. */
+const FISH_CONTACT_CM = 2 * FISH_RADIUS_CM;
+/** Fish start steering away from a wall inside this margin. */
+const WALL_MARGIN_CM = 45;
+const WALL_STEERING_WEIGHT = 3;
+const CRUISER_SPEED_FACTOR = 0.8;
+const EAT_DISTANCE_CM = 10;
+/** Software experiment coefficient, not a species feeding constant. */
+const INGEST_RATE_G_PER_S = 0.6;
+const LOG_LIMIT = 512;
+const OBSERVATION_INTERVAL_TICKS = 10;
+const ENTITY_LIMIT = 500;
+const TICK_LIMIT = 10_000_000;
+// Fixture body stores (grams). Kept disjoint: structure, reserve and gut never overlap.
+const STRUCTURAL_G = 2;
+const RESERVE_G = 0.2;
+const GUT_CAPACITY_G = 1;
+
+// ---------------------------------------------------------------------------
+// Validation helpers. They throw and never mutate.
+// ---------------------------------------------------------------------------
+
+export function requireValue(ok: unknown, message: string): asserts ok {
+  if (!ok) throw Error(message);
 }
-function validateVelocity(p: Vec3) { requireValue(p&&(['x','y','z'] as const).every(a=>finite(p[a],-100,100)),'Invalid current'); }
+
+const integer = (n: number, min = 0, max = Number.MAX_SAFE_INTEGER) => Number.isSafeInteger(n) && n >= min && n <= max;
+const finite = (n: number, min: number, max: number) => Number.isFinite(n) && n >= min && n <= max;
+const AXES = ['x', 'y', 'z'] as const;
+
+export function validatePosition(p: Vec3, margin = 0) {
+  requireValue(p && AXES.every(a => finite(p[a], margin, BOUNDS[a] - margin)), 'Position outside experimental tank');
+}
+
+function validateVelocity(p: Vec3) {
+  requireValue(p && AXES.every(a => finite(p[a], -100, 100)), 'Invalid current');
+}
+
 export function validateParameters(p: Parameters) {
-  requireValue(p&&finite(p.speed,0,100)&&finite(p.acceleration,1,200)&&finite(p.turnRate,.1,6)&&finite(p.visionRange,10,1000)&&finite(p.fovDegrees,10,360)&&typeof p.passive==='boolean','Invalid experimental parameters');
+  requireValue(
+    p && finite(p.speed, 0, 100) && finite(p.acceleration, 1, 200) && finite(p.turnRate, 0.1, 6)
+      && finite(p.visionRange, 10, 1000) && finite(p.fovDegrees, 10, 360) && typeof p.passive === 'boolean',
+    'Invalid experimental parameters',
+  );
 }
+
 function validateHabitat(h: Habitat) {
-  requireValue(h&&['marine','brackish','freshwater'].includes(h.kind)&&typeof h.name==='string'&&h.name.length<100,'Invalid habitat');
-  requireValue(finite(h.temperatureC,-2,40)&&finite(h.salinityPsu,0,45)&&finite(h.oxygenMgL,0,20)&&finite(h.turbidity,0,10)&&finite(h.surfaceY,BOUNDS.y,1000500)&&finite(h.densityKgM3,990,1040)&&finite(h.surfaceLight,0,1)&&finite(h.attenuationPerM,0,5),'Invalid water field');
-  requireValue(h.kind==='freshwater'?h.salinityPsu<=.5:h.kind==='brackish'?h.salinityPsu>.5&&h.salinityPsu<30:h.salinityPsu>=30,'Habitat/salinity mismatch');
+  requireValue(h && ['marine', 'brackish', 'freshwater'].includes(h.kind) && typeof h.name === 'string' && h.name.length < 100, 'Invalid habitat');
+  requireValue(
+    finite(h.temperatureC, -2, 40) && finite(h.salinityPsu, 0, 45) && finite(h.oxygenMgL, 0, 20)
+      && finite(h.turbidity, 0, 10) && finite(h.surfaceY, BOUNDS.y, 1000500) && finite(h.densityKgM3, 990, 1040)
+      && finite(h.surfaceLight, 0, 1) && finite(h.attenuationPerM, 0, 5),
+    'Invalid water field',
+  );
+  const salinityMatchesKind = h.kind === 'freshwater' ? h.salinityPsu <= 0.5
+    : h.kind === 'brackish' ? h.salinityPsu > 0.5 && h.salinityPsu < 30
+    : h.salinityPsu >= 30;
+  requireValue(salinityMatchesKind, 'Habitat/salinity mismatch');
   validateVelocity(h.current);
 }
+
 function validateDefinition(d: ExperimentDefinition) {
-  requireValue(d&&d.schema===1&&d.model==='living-1'&&typeof d.runId==='string'&&d.runId.length>0&&d.runId.length<=80,'Unsupported experiment');
-  requireValue(integer(d.seed,0,0xffffffff)&&integer(d.count,1,100)&&['forager','cruiser'].includes(d.species)&&['steering','reflection'].includes(d.motion),'Invalid fixture');
-  validateParameters(d.parameters); validateHabitat(d.habitat);
+  requireValue(d && d.schema === 1 && d.model === 'living-1' && typeof d.runId === 'string' && d.runId.length > 0 && d.runId.length <= 80, 'Unsupported experiment');
+  requireValue(
+    integer(d.seed, 0, 0xffffffff) && integer(d.count, 1, 100)
+      && ['forager', 'cruiser'].includes(d.species) && ['steering', 'reflection'].includes(d.motion),
+    'Invalid fixture',
+  );
+  validateParameters(d.parameters);
+  validateHabitat(d.habitat);
 }
-function allFinite(input: unknown,depth=0): void {
-  requireValue(depth<30,'Snapshot nesting limit');
-  if(typeof input==='number') requireValue(Number.isFinite(input),'Nonfinite state');
-  else if(input&&typeof input==='object') for(const v of Object.values(input)) allFinite(v,depth+1);
+
+function allFinite(input: unknown, depth = 0): void {
+  requireValue(depth < 30, 'Snapshot nesting limit');
+  if (typeof input === 'number') requireValue(Number.isFinite(input), 'Nonfinite state');
+  else if (input && typeof input === 'object') for (const v of Object.values(input)) allFinite(v, depth + 1);
 }
+
+const sum = <T>(items: readonly T[], value: (item: T) => number) => items.reduce((n, item) => n + value(item), 0);
+
+/** Food ledger error: introduced − removed − still in water − in guts. Zero when conserved. */
+function foodBalanceError(s: Snapshot) {
+  return s.foodInputG - s.foodOutputG - sum(s.food, f => f.quantityG) - sum(s.fish, f => f.gutG);
+}
+
+// ---------------------------------------------------------------------------
+// World
+// ---------------------------------------------------------------------------
+
 export class LivingWorld {
   #s: Snapshot;
+
   constructor(input: ExperimentDefinition) {
     validateDefinition(input);
-    this.#s={schema:1,model:'living-1',definition:structuredClone(input),tick:0,rng:input.seed,nextId:1,sequence:0,fish:[],food:[],obstacles:[],foodInputG:0,foodOutputG:0,events:[],observations:[],discardedEvents:0,discardedObservations:0};
-    for(let i=0;i<input.count;i++) {
-      const rows=input.count<=10?Math.min(input.count,5):10;
-      const x=150+Math.floor(i/rows)*70,y=50+(i%rows)*(400/Math.max(1,rows-1));
-      this.#s.fish.push(this.#fish({x,y:input.count===1?250:y,z:150},input.species));
+    this.#s = {
+      schema: 1, model: 'living-1', definition: structuredClone(input),
+      tick: 0, rng: input.seed, nextId: 1, sequence: 0,
+      fish: [], food: [], obstacles: [],
+      foodInputG: 0, foodOutputG: 0,
+      events: [], observations: [], discardedEvents: 0, discardedObservations: 0,
+    };
+    // Lay the starting school out in columns of up to 10 on the left of the tank.
+    for (let i = 0; i < input.count; i++) {
+      const rows = input.count <= 10 ? Math.min(input.count, 5) : 10;
+      const x = 150 + Math.floor(i / rows) * 70;
+      const y = 50 + (i % rows) * (400 / Math.max(1, rows - 1));
+      this.#s.fish.push(this.#newFish({ x, y: input.count === 1 ? 250 : y, z: 150 }, input.species));
     }
   }
-  get tick(){return this.#s.tick;}
-  get gutMassG(){return this.#s.fish.reduce((n,f)=>n+f.gutG,0);}
-  snapshot(): Snapshot {return structuredClone(this.#s);}
-  inspect(id:number) {const f=this.#s.fish.find(f=>f.id===id);return f?structuredClone(f):undefined;}
-  #random(){this.#s.rng=(Math.imul(this.#s.rng,1664525)+1013904223)>>>0;return this.#s.rng/4294967296;}
-  #id(){requireValue(this.#s.nextId<Number.MAX_SAFE_INTEGER,'ID exhausted');return this.#s.nextId++;}
-  #fish(position:Vec3,species:'forager'|'cruiser'):Fish {
-    const heading=unit({x:1,y:(this.#random()-.5)*.08,z:0});
-    return {id:this.#id(),species,habitatKind:this.#s.definition.habitat.kind,position:{...position},heading,desired:{...heading},swimVelocity:ZERO(),waterDrift:ZERO(),worldVelocity:ZERO(),gutG:0,structuralG:2,reserveG:.2,capacityG:1,goal:'ready',target:null,perceived:{tick:0,candidates:0,detected:[],rejected:[]},pathCm:0,collisions:0,firstFoodTick:null};
+
+  get tick() { return this.#s.tick; }
+  get gutMassG() { return sum(this.#s.fish, f => f.gutG); }
+
+  /** Detached copy of the complete state. */
+  snapshot(): Snapshot { return structuredClone(this.#s); }
+
+  /** Detached copy of one fish, or undefined. */
+  inspect(id: number) {
+    const f = this.#s.fish.find(f => f.id === id);
+    return f ? structuredClone(f) : undefined;
   }
-  #event(event:Omit<SimulationEvent,'schema'|'tick'>){
-    this.#s.events.push({schema:1,tick:this.tick,...event});
-    if(this.#s.events.length>512){this.#s.events.shift();this.#s.discardedEvents++;}
+
+  /** Linear congruential PRNG (Numerical Recipes constants); its state is saved in snapshots. */
+  #random() {
+    this.#s.rng = (Math.imul(this.#s.rng, 1664525) + 1013904223) >>> 0;
+    return this.#s.rng / 4294967296;
   }
+
+  /** Stable monotonic IDs shared by all entity kinds; never reused. */
+  #nextId() {
+    requireValue(this.#s.nextId < Number.MAX_SAFE_INTEGER, 'ID exhausted');
+    return this.#s.nextId++;
+  }
+
+  #newFish(position: Vec3, species: 'forager' | 'cruiser'): Fish {
+    const heading = unit({ x: 1, y: (this.#random() - 0.5) * 0.08, z: 0 });
+    // Field order is part of the serialized snapshot; keep it stable.
+    return {
+      id: this.#nextId(), species, habitatKind: this.#s.definition.habitat.kind,
+      position: { ...position }, heading, desired: { ...heading },
+      swimVelocity: ZERO(), waterDrift: ZERO(), worldVelocity: ZERO(),
+      gutG: 0, structuralG: STRUCTURAL_G, reserveG: RESERVE_G, capacityG: GUT_CAPACITY_G,
+      goal: 'ready', target: null, perceived: { tick: 0, candidates: 0, detected: [], rejected: [] },
+      pathCm: 0, collisions: 0, firstFoodTick: null,
+    };
+  }
+
+  /** Append to the bounded event log; the oldest entry is dropped and counted. */
+  #event(event: Omit<SimulationEvent, 'schema' | 'tick'>) {
+    this.#s.events.push({ schema: 1, tick: this.tick, ...event });
+    if (this.#s.events.length > LOG_LIMIT) {
+      this.#s.events.shift();
+      this.#s.discardedEvents++;
+    }
+  }
+
+  // ----- Commands ----------------------------------------------------------
+
+  /**
+   * Apply one recorded user command atomically.
+   * The command must match this run, the current tick and the next sequence number.
+   * It is applied to a temporary copy first; on any error the real state is untouched.
+   */
   command(command: UserCommand) {
-    requireValue(command?.schema===1&&command.runId===this.#s.definition.runId&&command.tick===this.tick&&command.sequence===this.#s.sequence,'Stale, duplicate or out-of-order command');
-    const candidate=LivingWorld.restore(this.snapshot());
+    requireValue(
+      command?.schema === 1 && command.runId === this.#s.definition.runId
+        && command.tick === this.tick && command.sequence === this.#s.sequence,
+      'Stale, duplicate or out-of-order command',
+    );
+    const candidate = LivingWorld.restore(this.snapshot());
     candidate.#apply(structuredClone(command.action));
     candidate.#s.sequence++;
-    candidate.#event({type:'command',detail:JSON.stringify(command.action)});
+    candidate.#event({ type: 'command', detail: JSON.stringify(command.action) });
     LivingWorld.validate(candidate.#s);
-    this.#s=candidate.#s;
+    this.#s = candidate.#s;
   }
-  #apply(a:Action) {
-    const s=this.#s;
-    if(a.type==='parameters'){validateParameters(a.value);s.definition.parameters=a.value;return;}
-    if(a.type==='current'){validateVelocity(a.velocity);s.definition.habitat.current=a.velocity;return;}
-    if(a.type==='remove'){
-      const f=s.fish.find(e=>e.id===a.id),food=s.food.find(e=>e.id===a.id);
-      requireValue(f||food||s.obstacles.some(e=>e.id===a.id),'Unknown entity');
-      s.foodOutputG+=(f?.gutG??0)+(food?.quantityG??0);
-      s.fish=s.fish.filter(e=>e.id!==a.id);s.food=s.food.filter(e=>e.id!==a.id);s.obstacles=s.obstacles.filter(e=>e.id!==a.id);return;
+
+  #apply(a: Action) {
+    const s = this.#s;
+    switch (a.type) {
+      case 'parameters':
+        validateParameters(a.value);
+        s.definition.parameters = a.value;
+        return;
+      case 'current':
+        validateVelocity(a.velocity);
+        s.definition.habitat.current = a.velocity;
+        return;
+      case 'remove': {
+        const fish = s.fish.find(e => e.id === a.id);
+        const food = s.food.find(e => e.id === a.id);
+        requireValue(fish || food || s.obstacles.some(e => e.id === a.id), 'Unknown entity');
+        // Removing a fish exports its gut contents; removing food exports the pellet.
+        s.foodOutputG += (fish?.gutG ?? 0) + (food?.quantityG ?? 0);
+        s.fish = s.fish.filter(e => e.id !== a.id);
+        s.food = s.food.filter(e => e.id !== a.id);
+        s.obstacles = s.obstacles.filter(e => e.id !== a.id);
+        return;
+      }
+      case 'move': {
+        const entity = [...s.fish, ...s.food, ...s.obstacles].find(e => e.id === a.id);
+        requireValue(entity, 'Unknown entity');
+        const radius = 'radiusCm' in entity ? entity.radiusCm : 'heading' in entity ? FISH_RADIUS_CM : 0;
+        validatePosition(a.position, radius);
+        this.#requireFreeSpace(a.position, radius, a.id);
+        entity.position = a.position;
+        return;
+      }
     }
-    if(a.type==='move'){
-      const e=[...s.fish,...s.food,...s.obstacles].find(e=>e.id===a.id);requireValue(e,'Unknown entity');
-      validatePosition(a.position,'radiusCm' in e?e.radiusCm:'heading' in e?6:0);
-      this.#placement(a.position,'radiusCm' in e?e.radiusCm:'heading' in e?6:0,a.id);
-      e.position=a.position; return;
-    }
-    requireValue(s.fish.length+s.food.length+s.obstacles.length<500,'Fixture entity limit (500)');
-    if(a.type==='addFood'){
-      validatePosition(a.position);requireValue(finite(a.quantityG,.001,100),'Invalid food grams');this.#placement(a.position,0);
-      s.food.push({id:this.#id(),position:a.position,quantityG:a.quantityG,kind:'pellet'});s.foodInputG+=a.quantityG;return;
-    }
-    if(a.type==='addFish'){
-      requireValue(['forager','cruiser'].includes(a.species),'Unknown illustrative species');validatePosition(a.position,6);this.#placement(a.position,6);
-      s.fish.push(this.#fish(a.position,a.species));return;
-    }
-    if(a.type==='addObstacle'){
-      requireValue(finite(a.radiusCm,5,80),'Invalid obstacle radius');validatePosition(a.position,a.radiusCm);this.#placement(a.position,a.radiusCm);
-      requireValue(!s.food.some(f=>distance(f.position,a.position)<=a.radiusCm),'Obstacle overlaps food');
-      s.obstacles.push({id:this.#id(),position:a.position,radiusCm:a.radiusCm});return;
+    requireValue(s.fish.length + s.food.length + s.obstacles.length < ENTITY_LIMIT, `Fixture entity limit (${ENTITY_LIMIT})`);
+    switch (a.type) {
+      case 'addFood':
+        validatePosition(a.position);
+        requireValue(finite(a.quantityG, 0.001, 100), 'Invalid food grams');
+        this.#requireFreeSpace(a.position, 0);
+        s.food.push({ id: this.#nextId(), position: a.position, quantityG: a.quantityG, kind: 'pellet' });
+        s.foodInputG += a.quantityG;
+        return;
+      case 'addFish':
+        requireValue(['forager', 'cruiser'].includes(a.species), 'Unknown illustrative species');
+        validatePosition(a.position, FISH_RADIUS_CM);
+        this.#requireFreeSpace(a.position, FISH_RADIUS_CM);
+        s.fish.push(this.#newFish(a.position, a.species));
+        return;
+      case 'addObstacle':
+        requireValue(finite(a.radiusCm, 5, 80), 'Invalid obstacle radius');
+        validatePosition(a.position, a.radiusCm);
+        this.#requireFreeSpace(a.position, a.radiusCm);
+        requireValue(!s.food.some(f => distance(f.position, a.position) <= a.radiusCm), 'Obstacle overlaps food');
+        s.obstacles.push({ id: this.#nextId(), position: a.position, radiusCm: a.radiusCm });
+        return;
     }
     throw Error('Unknown command');
   }
-  #placement(position:Vec3,radius:number,ignore=-1){
-    requireValue(!this.#s.obstacles.some(o=>o.id!==ignore&&distance(position,o.position)<=radius+o.radiusCm),'Placement intersects obstacle');
-    if(radius>0)requireValue(!this.#s.fish.some(f=>f.id!==ignore&&distance(position,f.position)<radius+6),'Placement intersects fish');
+
+  /** Reject placements that overlap an obstacle, or (for bodies with a radius) a fish. */
+  #requireFreeSpace(position: Vec3, radius: number, ignoreId = -1) {
+    requireValue(
+      !this.#s.obstacles.some(o => o.id !== ignoreId && distance(position, o.position) <= radius + o.radiusCm),
+      'Placement intersects obstacle',
+    );
+    if (radius > 0) {
+      requireValue(
+        !this.#s.fish.some(f => f.id !== ignoreId && distance(position, f.position) < radius + FISH_RADIUS_CM),
+        'Placement intersects fish',
+      );
+    }
   }
-  step(){
-    const s=this.#s,p=s.definition.parameters,h=s.definition.habitat;
-    requireValue(this.tick<10000000,'Trial tick limit reached');
+
+  // ----- Simulation step ---------------------------------------------------
+
+  /** Advance exactly one fixed tick (DT seconds). */
+  step() {
+    const s = this.#s;
+    requireValue(this.tick < TICK_LIMIT, 'Trial tick limit reached');
     s.tick++;
-    // All sensors sample the same start-of-tick state; policies never see rejection diagnostics.
-    const sensed=s.fish.map(f=>vision(f,s.fish,s.food,s.obstacles,h,p,s.tick));
-    for(const [index,f] of s.fish.entries()){
-      f.perceived=sensed[index]!;
-      const intent=policy({position:{...f.position},heading:{...f.heading},gutG:f.gutG,capacityG:f.capacityG},f.perceived.detected);
-      let desired=intent.desired;
-      // Boundary steering uses own position, not hidden resource state.
-      const wall={x:0,y:0,z:0};
-      for(const a of ['x','y','z'] as const){if(f.position[a]<45)wall[a]=1;else if(f.position[a]>BOUNDS[a]-45)wall[a]=-1;}
-      if(length(wall)>0){desired=unit(add(desired,scale(wall,3)));intent.goal='wall avoidance';}
-      if(p.passive){intent.goal='passive drift';intent.speedScale=0;intent.target=null;}
-      if(intent.goal!==f.goal||intent.target!==f.target)this.#event({type:'decision',entityId:f.id,detail:`${intent.goal}; hunger=${(1-f.gutG/f.capacityG).toFixed(3)}; visible=${f.perceived.detected.map(e=>e.id).join(',')}; target=${intent.target??'none'}`});
-      f.goal=intent.goal;f.target=intent.target;f.desired={...desired};
-      const rotated=turn(f.heading,desired,p.turnRate*DT);
-      const targetVelocity=scale(rotated,p.speed*(f.species==='cruiser'?.8:1)*intent.speedScale);
-      const delta=sub(targetVelocity,f.swimVelocity);
-      if(s.definition.motion==='steering'){
-        f.swimVelocity=add(f.swimVelocity,scale(delta,Math.min(1,p.acceleration*DT/(length(delta)||1))));
-        if(length(f.swimVelocity)>1e-8)f.heading=unit(f.swimVelocity);
-      }
-      f.waterDrift=sampleWater(h,f.position).current;
-      const before={...f.position};
-      let next=add(before,scale(add(f.swimVelocity,f.waterDrift),DT));
-      if(s.definition.motion==='reflection'){
-        // Labeled comparison baseline; feeding still uses the same limited sensory pathway.
-        if(length(f.swimVelocity)<1e-6&&!p.passive)f.swimVelocity=scale(f.heading,p.speed);
-        next=add(before,scale(add(scale(f.heading,p.passive?0:p.speed),f.waterDrift),DT));
-        for(const a of ['x','y','z'] as const)if(next[a]<6||next[a]>BOUNDS[a]-6){next[a]=clamp(next[a],6,BOUNDS[a]-6);f.heading[a]*=-1;}
-        f.swimVelocity=scale(f.heading,p.passive?0:p.speed);
-      }
-      let contact=false;
-      for(const a of ['x','y','z'] as const){const bounded=clamp(next[a],6,BOUNDS[a]-6);if(bounded!==next[a])contact=true;next[a]=bounded;}
-      // Conservative swept-sphere stop. No tunneling; not a calibrated contact-force model.
-      if(s.obstacles.some(o=>segmentDistance(before,next,o.position)<o.radiusCm+6)||s.fish.some(other=>other.id!==f.id&&segmentDistance(before,next,other.position)<12)){next=before;contact=true;}
-      if(contact){f.collisions++;this.#event({type:'contact',entityId:f.id,detail:'Swept contact stop / wall clamp; no injury model'});}
-      f.position=next;f.worldVelocity=scale(sub(next,before),1/DT);f.pathCm+=distance(before,next);
-      if(!p.passive&&f.target!==null){
-        const food=s.food.find(e=>e.id===f.target);
-        if(food&&f.perceived.detected.some(e=>e.id===food.id)&&distance(f.position,food.position)<=10&&!s.obstacles.some(o=>segmentDistance(f.position,food.position,o.position)<=o.radiusCm)){
-          const amount=Math.min(food.quantityG,Math.max(0,f.capacityG-f.gutG),.6*DT);
-          if(amount>1e-10){food.quantityG-=amount;f.gutG+=amount;f.firstFoodTick??=s.tick;this.#event({type:'ingest',entityId:f.id,amountG:amount,detail:`Food ${food.id} → gut; visual eligibility + distance ≤10 cm`});}
-          if(food.quantityG<1e-10){s.foodOutputG+=food.quantityG;s.food=s.food.filter(e=>e.id!==food.id);}
+    // 1. All sensors sample the same start-of-tick state.
+    const sensed = s.fish.map(f => vision(f, s.fish, s.food, s.obstacles, s.definition.habitat, s.definition.parameters, s.tick));
+    for (const [index, f] of s.fish.entries()) {
+      f.perceived = sensed[index]!;
+      const intent = this.#decide(f);
+      this.#swim(f, intent);
+      this.#move(f);
+      this.#ingest(f);
+      this.#observe(f);
+    }
+  }
+
+  /** 2. Pick a goal from own state and detected stimuli; rejection diagnostics are never passed in. */
+  #decide(f: Fish): Intent {
+    const p = this.#s.definition.parameters;
+    // The policy gets a detached projection of the fish's own state only.
+    const intent = policy({ position: { ...f.position }, heading: { ...f.heading }, gutG: f.gutG, capacityG: f.capacityG }, f.perceived.detected);
+    let desired = intent.desired;
+    // Anticipatory wall steering uses the fish's own position, not hidden resource state.
+    const wallPush = ZERO();
+    for (const a of AXES) {
+      if (f.position[a] < WALL_MARGIN_CM) wallPush[a] = 1;
+      else if (f.position[a] > BOUNDS[a] - WALL_MARGIN_CM) wallPush[a] = -1;
+    }
+    if (length(wallPush) > 0) {
+      desired = unit(add(desired, scale(wallPush, WALL_STEERING_WEIGHT)));
+      intent.goal = 'wall avoidance';
+    }
+    if (p.passive) {
+      intent.goal = 'passive drift';
+      intent.speedScale = 0;
+      intent.target = null;
+    }
+    if (intent.goal !== f.goal || intent.target !== f.target) {
+      const hunger = (1 - f.gutG / f.capacityG).toFixed(3);
+      const visible = f.perceived.detected.map(e => e.id).join(',');
+      this.#event({ type: 'decision', entityId: f.id, detail: `${intent.goal}; hunger=${hunger}; visible=${visible}; target=${intent.target ?? 'none'}` });
+    }
+    f.goal = intent.goal;
+    f.target = intent.target;
+    f.desired = { ...desired };
+    return intent;
+  }
+
+  /**
+   * 3. Water-relative swimming. Heading turns at most turnRate·DT toward the desired
+   * direction and velocity changes by at most acceleration·DT. Heading follows the
+   * swim velocity, so drift from current never makes the body point backward.
+   * Reflection mode ignores this and is handled in #move.
+   */
+  #swim(f: Fish, intent: Intent) {
+    if (this.#s.definition.motion !== 'steering') return;
+    const p = this.#s.definition.parameters;
+    const rotated = turn(f.heading, f.desired, p.turnRate * DT);
+    const speedFactor = f.species === 'cruiser' ? CRUISER_SPEED_FACTOR : 1;
+    const targetVelocity = scale(rotated, p.speed * speedFactor * intent.speedScale);
+    const delta = sub(targetVelocity, f.swimVelocity);
+    f.swimVelocity = add(f.swimVelocity, scale(delta, Math.min(1, p.acceleration * DT / (length(delta) || 1))));
+    if (length(f.swimVelocity) > 1e-8) f.heading = unit(f.swimVelocity);
+  }
+
+  /** 4. Displace by swim velocity plus current, clamp to the tank and stop on swept contact. */
+  #move(f: Fish) {
+    const s = this.#s;
+    const p = s.definition.parameters;
+    f.waterDrift = sampleWater(s.definition.habitat, f.position).current;
+    const before = { ...f.position };
+    let next = add(before, scale(add(f.swimVelocity, f.waterDrift), DT));
+    if (s.definition.motion === 'reflection') {
+      // Labeled comparison baseline: straight lines that bounce off walls and ignore steering.
+      // Feeding still uses the same limited sensory pathway.
+      if (length(f.swimVelocity) < 1e-6 && !p.passive) f.swimVelocity = scale(f.heading, p.speed);
+      next = add(before, scale(add(scale(f.heading, p.passive ? 0 : p.speed), f.waterDrift), DT));
+      for (const a of AXES) {
+        if (next[a] < FISH_RADIUS_CM || next[a] > BOUNDS[a] - FISH_RADIUS_CM) {
+          next[a] = clamp(next[a], FISH_RADIUS_CM, BOUNDS[a] - FISH_RADIUS_CM);
+          f.heading[a] *= -1;
         }
       }
-      if(s.tick%10===0){s.observations.push({schema:1,tick:s.tick,fishId:f.id,position:{...f.position},goal:f.goal,detected:f.perceived.detected.map(e=>e.id),gutG:f.gutG,pathCm:f.pathCm,status:'sampled'});if(s.observations.length>512){s.observations.shift();s.discardedObservations++;}}
+      f.swimVelocity = scale(f.heading, p.passive ? 0 : p.speed);
+    }
+    // Hard tank bounds are the final guard behind anticipatory wall steering.
+    let contact = false;
+    for (const a of AXES) {
+      const bounded = clamp(next[a], FISH_RADIUS_CM, BOUNDS[a] - FISH_RADIUS_CM);
+      if (bounded !== next[a]) contact = true;
+      next[a] = bounded;
+    }
+    // Conservative swept-sphere stop: no tunneling, but bodies can jam.
+    // Not a calibrated contact-force or hydrodynamic model; contact is not injury.
+    const hitsObstacle = s.obstacles.some(o => segmentDistance(before, next, o.position) < o.radiusCm + FISH_RADIUS_CM);
+    // `!hitsObstacle &&` keeps the original short-circuit: skip the fish scan once an obstacle already stops us.
+    const hitsFish = !hitsObstacle && s.fish.some(other => other.id !== f.id && segmentDistance(before, next, other.position) < FISH_CONTACT_CM);
+    if (hitsObstacle || hitsFish) {
+      next = before;
+      contact = true;
+    }
+    if (contact) {
+      f.collisions++;
+      this.#event({ type: 'contact', entityId: f.id, detail: 'Swept contact stop / wall clamp; no injury model' });
+    }
+    f.position = next;
+    f.worldVelocity = scale(sub(next, before), 1 / DT);
+    f.pathCm += distance(before, next);
+  }
+
+  /**
+   * 5. Ingestion: food → gut transfer, not digestion.
+   * Requires the target to be currently detected, within EAT_DISTANCE_CM after moving,
+   * with a clear line past obstacles and room in the gut. Stable fish order resolves
+   * competition, so mass is never consumed twice.
+   */
+  #ingest(f: Fish) {
+    const s = this.#s;
+    if (s.definition.parameters.passive || f.target === null) return;
+    const food = s.food.find(e => e.id === f.target);
+    if (!food || !this.#canEat(f, food)) return;
+    const amount = Math.min(food.quantityG, Math.max(0, f.capacityG - f.gutG), INGEST_RATE_G_PER_S * DT);
+    if (amount > 1e-10) {
+      food.quantityG -= amount;
+      f.gutG += amount;
+      f.firstFoodTick ??= s.tick;
+      this.#event({ type: 'ingest', entityId: f.id, amountG: amount, detail: `Food ${food.id} → gut; visual eligibility + distance ≤10 cm` });
+    }
+    if (food.quantityG < 1e-10) {
+      // Floating-point residue is booked as removed so the ledger stays exact.
+      s.foodOutputG += food.quantityG;
+      s.food = s.food.filter(e => e.id !== food.id);
     }
   }
-  metrics(){
-    const s=this.#s,latencies=s.fish.flatMap(f=>f.firstFoodTick===null?[]:[f.firstFoodTick*DT]);
-    return {status:'modeled' as const,reached:latencies.length,latencySeconds:latencies.length?Math.min(...latencies):null,pathCm:s.fish.reduce((n,f)=>n+f.pathCm,0),collisions:s.fish.reduce((n,f)=>n+f.collisions,0),foodBalanceErrorG:s.foodInputG-s.foodOutputG-s.food.reduce((n,f)=>n+f.quantityG,0)-s.fish.reduce((n,f)=>n+f.gutG,0)};
+
+  #canEat(f: Fish, food: Food) {
+    return f.perceived.detected.some(e => e.id === food.id)
+      && distance(f.position, food.position) <= EAT_DISTANCE_CM
+      && !this.#s.obstacles.some(o => segmentDistance(f.position, food.position, o.position) <= o.radiusCm);
   }
-  static validate(s: Snapshot){
-    requireValue(s&&s.schema===1&&s.model==='living-1','Unsupported snapshot');allFinite(s);validateDefinition(s.definition);
-    requireValue(integer(s.tick,0,10000000)&&integer(s.rng,0,0xffffffff)&&integer(s.nextId,1)&&integer(s.sequence)&&integer(s.discardedEvents)&&integer(s.discardedObservations),'Invalid clocks/allocator');
-    requireValue(Array.isArray(s.fish)&&Array.isArray(s.food)&&Array.isArray(s.obstacles)&&s.fish.length+s.food.length+s.obstacles.length<=500,'Invalid entities');
-    const ids=new Set<number>();
-    for(const e of [...s.fish,...s.food,...s.obstacles]){requireValue(integer(e.id,1)&&e.id<s.nextId&&!ids.has(e.id),'Invalid entity identity');ids.add(e.id);validatePosition(e.position);}
-    for(const f of s.fish){
-      validatePosition(f.position,6);
-      requireValue(['forager','cruiser'].includes(f.species)&&f.habitatKind===s.definition.habitat.kind&&Math.abs(length(f.heading)-1)<1e-7&&Math.abs(length(f.desired)-1)<1e-7,'Invalid fish profile/heading');
-      requireValue(finite(f.gutG,0,1)&&f.capacityG===1&&f.structuralG===2&&f.reserveG===.2&&finite(f.pathCm,0,1e12)&&integer(f.collisions)&&typeof f.goal==='string'&&(f.target===null||integer(f.target,1))&&(f.firstFoodTick===null||integer(f.firstFoodTick,0,s.tick)),'Invalid fish stores/state');
-      for(const v of [f.swimVelocity,f.worldVelocity,f.waterDrift])requireValue(v&&Object.values(v).length===3&&Object.values(v).every(n=>finite(n,-300,300)),'Invalid motion');
-      requireValue(f.perceived&&integer(f.perceived.tick,0,s.tick)&&integer(f.perceived.candidates)&&Array.isArray(f.perceived.detected)&&Array.isArray(f.perceived.rejected)&&f.perceived.detected.length<=500&&f.perceived.rejected.length<=500,'Invalid perception');
-      for(const e of f.perceived.detected){requireValue(integer(e.id,1)&&['fish','food'].includes(e.kind)&&e.channel==='vision'&&finite(e.distanceCm,0,2000),'Invalid stimulus');validatePosition(e.position);}
-      for(const e of f.perceived.rejected)requireValue(integer(e.id,1)&&['range','outside FOV','occluded','dark'].includes(e.reason),'Invalid rejection diagnostic');
-      requireValue(!s.obstacles.some(o=>distance(f.position,o.position)<o.radiusCm+6-1e-7)&&!s.fish.some(other=>other.id!==f.id&&distance(f.position,other.position)<12-1e-7),'Snapshot contains penetrating bodies');
+
+  /** 6. Bounded observation sample every OBSERVATION_INTERVAL_TICKS ticks. */
+  #observe(f: Fish) {
+    const s = this.#s;
+    if (s.tick % OBSERVATION_INTERVAL_TICKS !== 0) return;
+    s.observations.push({
+      schema: 1, tick: s.tick, fishId: f.id, position: { ...f.position }, goal: f.goal,
+      detected: f.perceived.detected.map(e => e.id), gutG: f.gutG, pathCm: f.pathCm, status: 'sampled',
+    });
+    if (s.observations.length > LOG_LIMIT) {
+      s.observations.shift();
+      s.discardedObservations++;
     }
-    for(const e of s.food)requireValue(e.kind==='pellet'&&finite(e.quantityG,0,100),'Invalid food');
-    for(const e of s.obstacles){requireValue(finite(e.radiusCm,5,80),'Invalid obstacle');validatePosition(e.position,e.radiusCm);requireValue(!s.food.some(food=>distance(food.position,e.position)<=e.radiusCm)&&!s.obstacles.some(o=>o.id!==e.id&&distance(o.position,e.position)<=o.radiusCm+e.radiusCm),'Overlapping obstacle/resource');}
-    requireValue(finite(s.foodInputG,0,1e12)&&finite(s.foodOutputG,0,s.foodInputG)&&Math.abs(s.foodInputG-s.foodOutputG-s.food.reduce((n,f)=>n+f.quantityG,0)-s.fish.reduce((n,f)=>n+f.gutG,0))<1e-7,'Food ledger mismatch');
-    requireValue(Array.isArray(s.events)&&s.events.length<=512&&Array.isArray(s.observations)&&s.observations.length<=512,'Invalid bounded logs');
-    for(const e of s.events)requireValue(e.schema===1&&integer(e.tick,0,s.tick)&&['command','decision','ingest','contact'].includes(e.type)&&typeof e.detail==='string'&&e.detail.length<2000,'Invalid event');
-    for(const e of s.observations){requireValue(e.schema===1&&integer(e.tick,0,s.tick)&&integer(e.fishId,1)&&e.status==='sampled'&&Array.isArray(e.detected)&&finite(e.gutG,0,1)&&finite(e.pathCm,0,1e12)&&typeof e.goal==='string','Invalid observation');validatePosition(e.position);}
   }
-  static restore(input: unknown){
-    const s=structuredClone(input) as Snapshot;LivingWorld.validate(s);
-    const w=new LivingWorld({...s.definition,count:1});w.#s=s;return w;
+
+  // ----- Read-only results -------------------------------------------------
+
+  /** Modeled outcomes of the current state (not biological validation). */
+  metrics() {
+    const s = this.#s;
+    const latencies = s.fish.flatMap(f => (f.firstFoodTick === null ? [] : [f.firstFoodTick * DT]));
+    return {
+      status: 'modeled' as const,
+      reached: latencies.length,
+      latencySeconds: latencies.length ? Math.min(...latencies) : null,
+      pathCm: sum(s.fish, f => f.pathCm),
+      collisions: sum(s.fish, f => f.collisions),
+      foodBalanceErrorG: foodBalanceError(s),
+    };
   }
+
+  // ----- Snapshot validation and restore -----------------------------------
+
+  /** Throw unless `s` is a complete, self-consistent schema-1 snapshot. */
+  static validate(s: Snapshot) {
+    requireValue(s && s.schema === 1 && s.model === 'living-1', 'Unsupported snapshot');
+    allFinite(s);
+    validateDefinition(s.definition);
+    requireValue(
+      integer(s.tick, 0, TICK_LIMIT) && integer(s.rng, 0, 0xffffffff) && integer(s.nextId, 1) && integer(s.sequence)
+        && integer(s.discardedEvents) && integer(s.discardedObservations),
+      'Invalid clocks/allocator',
+    );
+    requireValue(
+      Array.isArray(s.fish) && Array.isArray(s.food) && Array.isArray(s.obstacles)
+        && s.fish.length + s.food.length + s.obstacles.length <= ENTITY_LIMIT,
+      'Invalid entities',
+    );
+    const ids = new Set<number>();
+    for (const e of [...s.fish, ...s.food, ...s.obstacles]) {
+      requireValue(integer(e.id, 1) && e.id < s.nextId && !ids.has(e.id), 'Invalid entity identity');
+      ids.add(e.id);
+      validatePosition(e.position);
+    }
+    for (const f of s.fish) validateFish(s, f);
+    for (const e of s.food) requireValue(e.kind === 'pellet' && finite(e.quantityG, 0, 100), 'Invalid food');
+    for (const e of s.obstacles) {
+      requireValue(finite(e.radiusCm, 5, 80), 'Invalid obstacle');
+      validatePosition(e.position, e.radiusCm);
+      requireValue(
+        !s.food.some(food => distance(food.position, e.position) <= e.radiusCm)
+          && !s.obstacles.some(o => o.id !== e.id && distance(o.position, e.position) <= o.radiusCm + e.radiusCm),
+        'Overlapping obstacle/resource',
+      );
+    }
+    requireValue(
+      finite(s.foodInputG, 0, 1e12) && finite(s.foodOutputG, 0, s.foodInputG) && Math.abs(foodBalanceError(s)) < 1e-7,
+      'Food ledger mismatch',
+    );
+    requireValue(Array.isArray(s.events) && s.events.length <= LOG_LIMIT && Array.isArray(s.observations) && s.observations.length <= LOG_LIMIT, 'Invalid bounded logs');
+    for (const e of s.events) {
+      requireValue(
+        e.schema === 1 && integer(e.tick, 0, s.tick) && ['command', 'decision', 'ingest', 'contact'].includes(e.type)
+          && typeof e.detail === 'string' && e.detail.length < 2000,
+        'Invalid event',
+      );
+    }
+    for (const e of s.observations) {
+      requireValue(
+        e.schema === 1 && integer(e.tick, 0, s.tick) && integer(e.fishId, 1) && e.status === 'sampled'
+          && Array.isArray(e.detected) && finite(e.gutG, 0, 1) && finite(e.pathCm, 0, 1e12) && typeof e.goal === 'string',
+        'Invalid observation',
+      );
+      validatePosition(e.position);
+    }
+  }
+
+  /** Build a World from a validated detached copy of `input`. */
+  static restore(input: unknown) {
+    const s = structuredClone(input) as Snapshot;
+    LivingWorld.validate(s);
+    const world = new LivingWorld({ ...s.definition, count: 1 });
+    world.#s = s;
+    return world;
+  }
+}
+
+function validateFish(s: Snapshot, f: Fish) {
+  validatePosition(f.position, FISH_RADIUS_CM);
+  requireValue(
+    ['forager', 'cruiser'].includes(f.species) && f.habitatKind === s.definition.habitat.kind
+      && Math.abs(length(f.heading) - 1) < 1e-7 && Math.abs(length(f.desired) - 1) < 1e-7,
+    'Invalid fish profile/heading',
+  );
+  requireValue(
+    finite(f.gutG, 0, 1) && f.capacityG === GUT_CAPACITY_G && f.structuralG === STRUCTURAL_G && f.reserveG === RESERVE_G
+      && finite(f.pathCm, 0, 1e12) && integer(f.collisions) && typeof f.goal === 'string'
+      && (f.target === null || integer(f.target, 1)) && (f.firstFoodTick === null || integer(f.firstFoodTick, 0, s.tick)),
+    'Invalid fish stores/state',
+  );
+  for (const v of [f.swimVelocity, f.worldVelocity, f.waterDrift]) {
+    requireValue(v && Object.values(v).length === 3 && Object.values(v).every(n => finite(n, -300, 300)), 'Invalid motion');
+  }
+  const seen = f.perceived;
+  requireValue(
+    seen && integer(seen.tick, 0, s.tick) && integer(seen.candidates) && Array.isArray(seen.detected) && Array.isArray(seen.rejected)
+      && seen.detected.length <= ENTITY_LIMIT && seen.rejected.length <= ENTITY_LIMIT,
+    'Invalid perception',
+  );
+  for (const e of seen.detected) {
+    requireValue(integer(e.id, 1) && ['fish', 'food'].includes(e.kind) && e.channel === 'vision' && finite(e.distanceCm, 0, 2000), 'Invalid stimulus');
+    validatePosition(e.position);
+  }
+  for (const e of seen.rejected) {
+    requireValue(integer(e.id, 1) && ['range', 'outside FOV', 'occluded', 'dark'].includes(e.reason), 'Invalid rejection diagnostic');
+  }
+  requireValue(
+    !s.obstacles.some(o => distance(f.position, o.position) < o.radiusCm + FISH_RADIUS_CM - 1e-7)
+      && !s.fish.some(other => other.id !== f.id && distance(f.position, other.position) < FISH_CONTACT_CM - 1e-7),
+    'Snapshot contains penetrating bodies',
+  );
 }
