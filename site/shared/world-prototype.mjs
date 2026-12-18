@@ -1,5 +1,7 @@
 /**
  * ASCean reference mechanics ONLY. Uncalibrated educational World prototype.
+ * FROZEN REFERENCE (ADR R2-001, 2026-12-18): kept unchanged for the legacy reference
+ * pages. LivingWorld (packages/core/src/living/) is the single authoritative engine.
  * World units: centimetres; X horizontal, Y vertical, Z into screen.
  * This is not the approved future engine/packages/core implementation.
  */

@@ -1,4 +1,5 @@
 import type { Vec3 } from '../index';
+import type { IdentitySnapshot } from './identity';
 export type { Vec3 };
 export type Evidence = 'source_verified' | 'calibrated' | 'illustrative' | 'proposed' | 'unknown';
 export type HabitatKind = 'marine' | 'brackish' | 'freshwater';
@@ -21,7 +22,21 @@ export type Action =
 export type UserCommand = { schema: 1; runId: string; tick: number; sequence: number; action: Action };
 export type SimulationEvent = { schema: 1; tick: number; type: 'command' | 'decision' | 'ingest' | 'contact'; entityId?: number; detail: string; amountG?: number };
 export type Observation = { schema: 1; tick: number; fishId: number; position: Vec3; goal: string; detected: number[]; gutG: number; pathCm: number; status: 'sampled' };
-export type Snapshot = { schema: 1; model: 'living-1'; definition: ExperimentDefinition; tick: number; rng: number; nextId: number; sequence: number; fish: Fish[]; food: Food[]; obstacles: Obstacle[]; foodInputG: number; foodOutputG: number; events: SimulationEvent[]; observations: Observation[]; discardedEvents: number; discardedObservations: number };
-export type ExperimentResult = { schema: 1; initial: Snapshot; commands: UserCommand[]; final: Snapshot; metrics: { status: 'modeled'; reached: number; latencySeconds: number | null; pathCm: number; collisions: number; foodBalanceErrorG: number }; note: string };
+/** Biological/behavioral model version. Changes only when simulated outcomes change. */
+export type ModelVersion = 'living-1';
+/** Snapshot schema 1 (R1 and earlier). Read-only legacy format: accepted only through explicit migration. */
+export type SnapshotV1 = { schema: 1; model: ModelVersion; definition: ExperimentDefinition; tick: number; rng: number; nextId: number; sequence: number; fish: Fish[]; food: Food[]; obstacles: Obstacle[]; foodInputG: number; foodOutputG: number; events: SimulationEvent[]; observations: Observation[]; discardedEvents: number; discardedObservations: number };
+/**
+ * Snapshot schema 2 (ADR R2-001). `schemaVersion` versions this file format;
+ * `modelVersion` versions the simulated biology/behavior. They change independently.
+ * Entity arrays are in update order (ascending EntityId), never physical storage order.
+ */
+export type Snapshot = { schemaVersion: 2; modelVersion: ModelVersion; definition: ExperimentDefinition; tick: number; rng: number; sequence: number; identity: IdentitySnapshot; fish: Fish[]; food: Food[]; obstacles: Obstacle[]; foodInputG: number; foodOutputG: number; events: SimulationEvent[]; observations: Observation[]; discardedEvents: number; discardedObservations: number };
+export type SnapshotV2 = Snapshot;
+export type Metrics = { status: 'modeled'; reached: number; latencySeconds: number | null; pathCm: number; collisions: number; foodBalanceErrorG: number };
+/** Trial record schema 1: wraps V1 snapshots. Replayed only through explicit migration. */
+export type ExperimentResultV1 = { schema: 1; initial: SnapshotV1; commands: UserCommand[]; final: SnapshotV1; metrics: Metrics; note: string };
+/** Trial record schema 2: wraps V2 snapshots. `migratedFrom` is set when the initial state came from an older schema. */
+export type ExperimentResult = { schema: 2; initial: Snapshot; commands: UserCommand[]; final: Snapshot; metrics: Metrics; note: string; migratedFrom?: 1 };
 export interface SensorChannel { readonly name: 'vision' | 'lateral-line' | 'hearing' | 'chemical' | 'touch' | 'physiology'; readonly status: 'implemented' | 'unavailable'; }
 export const SENSORS: readonly SensorChannel[] = [{ name: 'vision', status: 'implemented' }, ...(['lateral-line','hearing','chemical','touch','physiology'] as const).map(name => ({ name, status: 'unavailable' as const }))];

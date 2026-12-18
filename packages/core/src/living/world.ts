@@ -1,7 +1,10 @@
 // LivingWorld: the single authoritative owner of Living Ocean state.
 //
-// Everything that affects the future (entities, clocks, PRNG, ID allocator, logs)
-// lives in one plain Snapshot object. Callers only ever receive detached copies.
+// Everything that affects the future (entities, clocks, PRNG, identity table, logs)
+// is captured by snapshot(), a plain schema-2 object. Callers only ever receive
+// detached copies. Entities live in EntityStorage (storage.ts): dense per-kind
+// arrays with Swap-and-Pop removal, a generational slot table and an EntityId
+// registry. Physical storage order is not semantic and is never saved.
 // One step() advances one fixed tick in this order:
 //   1. sense    – every fish samples vision from the same start-of-tick state
 //   2. decide   – rule policy picks a goal from its own observations only
@@ -9,9 +12,12 @@
 //   4. move     – add water current, clamp to the tank, stop on swept contact
 //   5. ingest   – move eligible food mass into the gut (no digestion)
 //   6. observe  – every 10 ticks, record a bounded observation sample
-// Steps 2–6 run fish by fish in stable array order, so later fish see earlier
-// fish's new positions during contact checks. This order is part of replay.
-import type { Vec3, Fish, Food, Snapshot, ExperimentDefinition, UserCommand, Action, SimulationEvent, Parameters, Habitat } from './contracts';
+// Steps 2–6 run fish by fish in update order (ascending EntityId, identical to the
+// V1 array order), so later fish see earlier fish's new positions during contact
+// checks. Update order is part of replay; physical storage order is not.
+import type { Vec3, Fish, Food, Obstacle, Snapshot, ExperimentDefinition, UserCommand, Action, SimulationEvent, Parameters, Habitat, Observation } from './contracts';
+import { EntityStorage, type EntityKind } from './storage';
+import { validateIdentity, type EntityId, type Handle } from './identity';
 import {
   BOUNDS, DT, ZERO, add, sub, scale, length, unit, distance, turn, clamp, segmentDistance,
   vision, policy, sampleWater, type Intent,
@@ -97,26 +103,42 @@ function allFinite(input: unknown, depth = 0): void {
   else if (input && typeof input === 'object') for (const v of Object.values(input)) allFinite(v, depth + 1);
 }
 
+/** Floating-point sum in the given order. Callers pass update order so results replay bit-exactly. */
 const sum = <T>(items: readonly T[], value: (item: T) => number) => items.reduce((n, item) => n + value(item), 0);
 
 /** Food ledger error: introduced − removed − still in water − in guts. Zero when conserved. */
-function foodBalanceError(s: Snapshot) {
-  return s.foodInputG - s.foodOutputG - sum(s.food, f => f.quantityG) - sum(s.fish, f => f.gutG);
+function foodBalanceError(ledger: { foodInputG: number; foodOutputG: number }, food: readonly Food[], fish: readonly Fish[]) {
+  return ledger.foodInputG - ledger.foodOutputG - sum(food, f => f.quantityG) - sum(fish, f => f.gutG);
 }
+
+/** Snapshot schema written by this runtime. Older schemas go through snapshot-migration.ts. */
+export const SNAPSHOT_SCHEMA_VERSION = 2;
+/** Simulated model version. Bump only when outcomes change, together with golden hashes. */
+export const MODEL_VERSION = 'living-1';
+
+/** Mutable runtime state. Everything except entity storage is copied into snapshots as is. */
+type State = {
+  definition: ExperimentDefinition;
+  tick: number; rng: number; sequence: number;
+  entities: EntityStorage<Fish, Food, Obstacle>;
+  foodInputG: number; foodOutputG: number;
+  events: SimulationEvent[]; observations: Observation[];
+  discardedEvents: number; discardedObservations: number;
+};
 
 // ---------------------------------------------------------------------------
 // World
 // ---------------------------------------------------------------------------
 
 export class LivingWorld {
-  #s: Snapshot;
+  #s: State;
 
   constructor(input: ExperimentDefinition) {
     validateDefinition(input);
     this.#s = {
-      schema: 1, model: 'living-1', definition: structuredClone(input),
-      tick: 0, rng: input.seed, nextId: 1, sequence: 0,
-      fish: [], food: [], obstacles: [],
+      definition: structuredClone(input),
+      tick: 0, rng: input.seed, sequence: 0,
+      entities: new EntityStorage(),
       foodInputG: 0, foodOutputG: 0,
       events: [], observations: [], discardedEvents: 0, discardedObservations: 0,
     };
@@ -125,21 +147,53 @@ export class LivingWorld {
       const rows = input.count <= 10 ? Math.min(input.count, 5) : 10;
       const x = 150 + Math.floor(i / rows) * 70;
       const y = 50 + (i % rows) * (400 / Math.max(1, rows - 1));
-      this.#s.fish.push(this.#newFish({ x, y: input.count === 1 ? 250 : y, z: 150 }, input.species));
+      this.#addFish({ x, y: input.count === 1 ? 250 : y, z: 150 }, input.species);
     }
   }
 
   get tick() { return this.#s.tick; }
-  get gutMassG() { return sum(this.#s.fish, f => f.gutG); }
+  get gutMassG() { return sum(this.#fish(), f => f.gutG); }
 
-  /** Detached copy of the complete state. */
-  snapshot(): Snapshot { return structuredClone(this.#s); }
+  /** Detached copy of the complete state (schema 2). Entity arrays are in update order. */
+  snapshot(): Snapshot { return structuredClone(this.#view()); }
+
+  /** Schema-2 view sharing live objects. Internal: only for read-only validation and cloning. */
+  #view(): Snapshot {
+    const s = this.#s;
+    // Field order is part of the serialized snapshot and the golden hashes; keep it stable.
+    return {
+      schemaVersion: 2, modelVersion: 'living-1', definition: s.definition,
+      tick: s.tick, rng: s.rng, sequence: s.sequence,
+      identity: s.entities.identitySnapshot(),
+      fish: this.#fish(), food: this.#food(), obstacles: this.#obstacles(),
+      foodInputG: s.foodInputG, foodOutputG: s.foodOutputG,
+      events: s.events, observations: s.observations,
+      discardedEvents: s.discardedEvents, discardedObservations: s.discardedObservations,
+    };
+  }
 
   /** Detached copy of one fish, or undefined. */
-  inspect(id: number) {
-    const f = this.#s.fish.find(f => f.id === id);
+  inspect(id: EntityId) {
+    const f = this.#s.entities.get('fish', id);
     return f ? structuredClone(f) : undefined;
   }
+
+  /** Current generational handle of a live entity, or undefined. Handles are runtime references, not identity. */
+  handleOf(id: EntityId): Handle | undefined {
+    const h = this.#s.entities.handleOf(id);
+    return h ? { ...h } : undefined;
+  }
+
+  /** Detached copy of the entity behind `handle`, or undefined if the handle is stale. */
+  resolve(handle: Handle): { kind: EntityKind; record: Fish | Food | Obstacle } | undefined {
+    const hit = this.#s.entities.resolve(handle);
+    return hit ? structuredClone(hit) : undefined;
+  }
+
+  // Update-order views. Each call builds a new array of live records.
+  #fish() { return this.#s.entities.ordered('fish'); }
+  #food() { return this.#s.entities.ordered('food'); }
+  #obstacles() { return this.#s.entities.ordered('obstacle'); }
 
   /** Linear congruential PRNG (Numerical Recipes constants); its state is saved in snapshots. */
   #random() {
@@ -149,8 +203,11 @@ export class LivingWorld {
 
   /** Stable monotonic IDs shared by all entity kinds; never reused. */
   #nextId() {
-    requireValue(this.#s.nextId < Number.MAX_SAFE_INTEGER, 'ID exhausted');
-    return this.#s.nextId++;
+    return this.#s.entities.issueEntityId();
+  }
+
+  #addFish(position: Vec3, species: 'forager' | 'cruiser') {
+    this.#s.entities.add('fish', this.#newFish(position, species));
   }
 
   #newFish(position: Vec3, species: 'forager' | 'cruiser'): Fish {
@@ -192,7 +249,7 @@ export class LivingWorld {
     candidate.#apply(structuredClone(command.action));
     candidate.#s.sequence++;
     candidate.#event({ type: 'command', detail: JSON.stringify(command.action) });
-    LivingWorld.validate(candidate.#s);
+    LivingWorld.validate(candidate.#view());
     this.#s = candidate.#s;
   }
 
@@ -208,19 +265,18 @@ export class LivingWorld {
         s.definition.habitat.current = a.velocity;
         return;
       case 'remove': {
-        const fish = s.fish.find(e => e.id === a.id);
-        const food = s.food.find(e => e.id === a.id);
-        requireValue(fish || food || s.obstacles.some(e => e.id === a.id), 'Unknown entity');
+        const fish = s.entities.get('fish', a.id);
+        const food = s.entities.get('food', a.id);
+        requireValue(s.entities.kindOf(a.id), 'Unknown entity');
         // Removing a fish exports its gut contents; removing food exports the pellet.
         s.foodOutputG += (fish?.gutG ?? 0) + (food?.quantityG ?? 0);
-        s.fish = s.fish.filter(e => e.id !== a.id);
-        s.food = s.food.filter(e => e.id !== a.id);
-        s.obstacles = s.obstacles.filter(e => e.id !== a.id);
+        s.entities.remove(a.id);
         return;
       }
       case 'move': {
-        const entity = [...s.fish, ...s.food, ...s.obstacles].find(e => e.id === a.id);
-        requireValue(entity, 'Unknown entity');
+        const kind = s.entities.kindOf(a.id);
+        requireValue(kind, 'Unknown entity');
+        const entity = s.entities.get(kind, a.id)!;
         const radius = 'radiusCm' in entity ? entity.radiusCm : 'heading' in entity ? FISH_RADIUS_CM : 0;
         validatePosition(a.position, radius);
         this.#requireFreeSpace(a.position, radius, a.id);
@@ -228,41 +284,41 @@ export class LivingWorld {
         return;
       }
     }
-    requireValue(s.fish.length + s.food.length + s.obstacles.length < ENTITY_LIMIT, `Fixture entity limit (${ENTITY_LIMIT})`);
+    requireValue(s.entities.size < ENTITY_LIMIT, `Fixture entity limit (${ENTITY_LIMIT})`);
     switch (a.type) {
       case 'addFood':
         validatePosition(a.position);
         requireValue(finite(a.quantityG, 0.001, 100), 'Invalid food grams');
         this.#requireFreeSpace(a.position, 0);
-        s.food.push({ id: this.#nextId(), position: a.position, quantityG: a.quantityG, kind: 'pellet' });
+        s.entities.add('food', { id: this.#nextId(), position: a.position, quantityG: a.quantityG, kind: 'pellet' });
         s.foodInputG += a.quantityG;
         return;
       case 'addFish':
         requireValue(['forager', 'cruiser'].includes(a.species), 'Unknown illustrative species');
         validatePosition(a.position, FISH_RADIUS_CM);
         this.#requireFreeSpace(a.position, FISH_RADIUS_CM);
-        s.fish.push(this.#newFish(a.position, a.species));
+        this.#addFish(a.position, a.species);
         return;
       case 'addObstacle':
         requireValue(finite(a.radiusCm, 5, 80), 'Invalid obstacle radius');
         validatePosition(a.position, a.radiusCm);
         this.#requireFreeSpace(a.position, a.radiusCm);
-        requireValue(!s.food.some(f => distance(f.position, a.position) <= a.radiusCm), 'Obstacle overlaps food');
-        s.obstacles.push({ id: this.#nextId(), position: a.position, radiusCm: a.radiusCm });
+        requireValue(!s.entities.dense('food').some(f => distance(f.position, a.position) <= a.radiusCm), 'Obstacle overlaps food');
+        s.entities.add('obstacle', { id: this.#nextId(), position: a.position, radiusCm: a.radiusCm });
         return;
     }
     throw Error('Unknown command');
   }
 
-  /** Reject placements that overlap an obstacle, or (for bodies with a radius) a fish. */
+  /** Reject placements that overlap an obstacle, or (for bodies with a radius) a fish. Order-independent. */
   #requireFreeSpace(position: Vec3, radius: number, ignoreId = -1) {
     requireValue(
-      !this.#s.obstacles.some(o => o.id !== ignoreId && distance(position, o.position) <= radius + o.radiusCm),
+      !this.#s.entities.dense('obstacle').some(o => o.id !== ignoreId && distance(position, o.position) <= radius + o.radiusCm),
       'Placement intersects obstacle',
     );
     if (radius > 0) {
       requireValue(
-        !this.#s.fish.some(f => f.id !== ignoreId && distance(position, f.position) < radius + FISH_RADIUS_CM),
+        !this.#s.entities.dense('fish').some(f => f.id !== ignoreId && distance(position, f.position) < radius + FISH_RADIUS_CM),
         'Placement intersects fish',
       );
     }
@@ -275,9 +331,15 @@ export class LivingWorld {
     const s = this.#s;
     requireValue(this.tick < TICK_LIMIT, 'Trial tick limit reached');
     s.tick++;
-    // 1. All sensors sample the same start-of-tick state.
-    const sensed = s.fish.map(f => vision(f, s.fish, s.food, s.obstacles, s.definition.habitat, s.definition.parameters, s.tick));
-    for (const [index, f] of s.fish.entries()) {
+    // Fish and obstacles cannot appear or disappear inside a tick, so these update-order
+    // views stay valid. Food can be eaten up, so stages look it up by id instead.
+    const fish = this.#fish();
+    const food = this.#food();
+    const obstacles = this.#obstacles();
+    // 1. All sensors sample the same start-of-tick state, in update order
+    //    (vision's candidate and rejection lists are ordered by its inputs).
+    const sensed = fish.map(f => vision(f, fish, food, obstacles, s.definition.habitat, s.definition.parameters, s.tick));
+    for (const [index, f] of fish.entries()) {
       f.perceived = sensed[index]!;
       const intent = this.#decide(f);
       this.#swim(f, intent);
@@ -365,9 +427,9 @@ export class LivingWorld {
     }
     // Conservative swept-sphere stop: no tunneling, but bodies can jam.
     // Not a calibrated contact-force or hydrodynamic model; contact is not injury.
-    const hitsObstacle = s.obstacles.some(o => segmentDistance(before, next, o.position) < o.radiusCm + FISH_RADIUS_CM);
+    const hitsObstacle = s.entities.dense('obstacle').some(o => segmentDistance(before, next, o.position) < o.radiusCm + FISH_RADIUS_CM);
     // `!hitsObstacle &&` keeps the original short-circuit: skip the fish scan once an obstacle already stops us.
-    const hitsFish = !hitsObstacle && s.fish.some(other => other.id !== f.id && segmentDistance(before, next, other.position) < FISH_CONTACT_CM);
+    const hitsFish = !hitsObstacle && s.entities.dense('fish').some(other => other.id !== f.id && segmentDistance(before, next, other.position) < FISH_CONTACT_CM);
     if (hitsObstacle || hitsFish) {
       next = before;
       contact = true;
@@ -390,7 +452,7 @@ export class LivingWorld {
   #ingest(f: Fish) {
     const s = this.#s;
     if (s.definition.parameters.passive || f.target === null) return;
-    const food = s.food.find(e => e.id === f.target);
+    const food = s.entities.get('food', f.target);
     if (!food || !this.#canEat(f, food)) return;
     const amount = Math.min(food.quantityG, Math.max(0, f.capacityG - f.gutG), INGEST_RATE_G_PER_S * DT);
     if (amount > 1e-10) {
@@ -402,14 +464,14 @@ export class LivingWorld {
     if (food.quantityG < 1e-10) {
       // Floating-point residue is booked as removed so the ledger stays exact.
       s.foodOutputG += food.quantityG;
-      s.food = s.food.filter(e => e.id !== food.id);
+      s.entities.remove(food.id);
     }
   }
 
   #canEat(f: Fish, food: Food) {
     return f.perceived.detected.some(e => e.id === food.id)
       && distance(f.position, food.position) <= EAT_DISTANCE_CM
-      && !this.#s.obstacles.some(o => segmentDistance(f.position, food.position, o.position) <= o.radiusCm);
+      && !this.#s.entities.dense('obstacle').some(o => segmentDistance(f.position, food.position, o.position) <= o.radiusCm);
   }
 
   /** 6. Bounded observation sample every OBSERVATION_INTERVAL_TICKS ticks. */
@@ -430,27 +492,34 @@ export class LivingWorld {
 
   /** Modeled outcomes of the current state (not biological validation). */
   metrics() {
-    const s = this.#s;
-    const latencies = s.fish.flatMap(f => (f.firstFoodTick === null ? [] : [f.firstFoodTick * DT]));
+    const fish = this.#fish();
+    const latencies = fish.flatMap(f => (f.firstFoodTick === null ? [] : [f.firstFoodTick * DT]));
     return {
       status: 'modeled' as const,
       reached: latencies.length,
       latencySeconds: latencies.length ? Math.min(...latencies) : null,
-      pathCm: sum(s.fish, f => f.pathCm),
-      collisions: sum(s.fish, f => f.collisions),
-      foodBalanceErrorG: foodBalanceError(s),
+      pathCm: sum(fish, f => f.pathCm),
+      collisions: sum(fish, f => f.collisions),
+      foodBalanceErrorG: foodBalanceError(this.#s, this.#food(), fish),
     };
   }
 
   // ----- Snapshot validation and restore -----------------------------------
 
-  /** Throw unless `s` is a complete, self-consistent schema-1 snapshot. */
+  /**
+   * Throw unless `s` is a complete, self-consistent schema-2 snapshot.
+   * Schema 1 input is rejected here on purpose: call migrateSnapshot() first.
+   */
   static validate(s: Snapshot) {
-    requireValue(s && s.schema === 1 && s.model === 'living-1', 'Unsupported snapshot');
+    requireValue(s && typeof s === 'object', 'Unsupported snapshot');
+    requireValue((s as { schema?: unknown }).schema !== 1, 'Snapshot schema 1 must be migrated explicitly (migrateSnapshot)');
+    requireValue(s.schemaVersion === SNAPSHOT_SCHEMA_VERSION, 'Unsupported snapshot schema version');
+    requireValue(s.modelVersion === MODEL_VERSION, 'Unsupported model version; models are never upgraded silently');
     allFinite(s);
     validateDefinition(s.definition);
+    validateIdentity(s.identity);
     requireValue(
-      integer(s.tick, 0, TICK_LIMIT) && integer(s.rng, 0, 0xffffffff) && integer(s.nextId, 1) && integer(s.sequence)
+      integer(s.tick, 0, TICK_LIMIT) && integer(s.rng, 0, 0xffffffff) && integer(s.sequence)
         && integer(s.discardedEvents) && integer(s.discardedObservations),
       'Invalid clocks/allocator',
     );
@@ -460,11 +529,18 @@ export class LivingWorld {
       'Invalid entities',
     );
     const ids = new Set<number>();
-    for (const e of [...s.fish, ...s.food, ...s.obstacles]) {
-      requireValue(integer(e.id, 1) && e.id < s.nextId && !ids.has(e.id), 'Invalid entity identity');
-      ids.add(e.id);
-      validatePosition(e.position);
+    for (const list of [s.fish, s.food, s.obstacles]) {
+      // Update order: strictly ascending EntityId inside each kind.
+      for (const [i, e] of list.entries()) {
+        requireValue(integer(e.id, 1) && e.id < s.identity.nextEntityId && !ids.has(e.id), 'Invalid entity identity');
+        requireValue(i === 0 || list[i - 1]!.id < e.id, 'Entities not in update order');
+        ids.add(e.id);
+        validatePosition(e.position);
+      }
     }
+    // Every entity owns exactly one live slot and every live slot belongs to an entity.
+    const live = s.identity.slots.filter(r => r.entityId !== null);
+    requireValue(live.length === ids.size && live.every(r => ids.has(r.entityId!)), 'Identity table does not match entities');
     for (const f of s.fish) validateFish(s, f);
     for (const e of s.food) requireValue(e.kind === 'pellet' && finite(e.quantityG, 0, 100), 'Invalid food');
     for (const e of s.obstacles) {
@@ -477,7 +553,7 @@ export class LivingWorld {
       );
     }
     requireValue(
-      finite(s.foodInputG, 0, 1e12) && finite(s.foodOutputG, 0, s.foodInputG) && Math.abs(foodBalanceError(s)) < 1e-7,
+      finite(s.foodInputG, 0, 1e12) && finite(s.foodOutputG, 0, s.foodInputG) && Math.abs(foodBalanceError(s, s.food, s.fish)) < 1e-7,
       'Food ledger mismatch',
     );
     requireValue(Array.isArray(s.events) && s.events.length <= LOG_LIMIT && Array.isArray(s.observations) && s.observations.length <= LOG_LIMIT, 'Invalid bounded logs');
@@ -498,12 +574,18 @@ export class LivingWorld {
     }
   }
 
-  /** Build a World from a validated detached copy of `input`. */
+  /** Build a World from a validated detached copy of a schema-2 snapshot. */
   static restore(input: unknown) {
     const s = structuredClone(input) as Snapshot;
     LivingWorld.validate(s);
     const world = new LivingWorld({ ...s.definition, count: 1 });
-    world.#s = s;
+    const entities = EntityStorage.restore<Fish, Food, Obstacle>(s.identity, { fish: s.fish, food: s.food, obstacle: s.obstacles });
+    world.#s = {
+      definition: s.definition, tick: s.tick, rng: s.rng, sequence: s.sequence, entities,
+      foodInputG: s.foodInputG, foodOutputG: s.foodOutputG,
+      events: s.events, observations: s.observations,
+      discardedEvents: s.discardedEvents, discardedObservations: s.discardedObservations,
+    };
     return world;
   }
 }
@@ -522,7 +604,8 @@ function validateFish(s: Snapshot, f: Fish) {
     'Invalid fish stores/state',
   );
   for (const v of [f.swimVelocity, f.worldVelocity, f.waterDrift]) {
-    requireValue(v && Object.values(v).length === 3 && Object.values(v).every(n => finite(n, -300, 300)), 'Invalid motion');
+    // Exactly the keys x, y, z (R1 review finding: V1 only counted three values).
+    requireValue(v && Object.keys(v).length === 3 && AXES.every(a => finite(v[a], -300, 300)), 'Invalid motion');
   }
   const seen = f.perceived;
   requireValue(

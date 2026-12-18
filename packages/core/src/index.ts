@@ -1,3 +1,6 @@
+// FROZEN REFERENCE (ADR R2-001, 2026-12-18). The M0 World below is kept unchanged as a
+// labeled comparison reference for the M0 foundation pages and tests. LivingWorld
+// (./living/) is the single authoritative engine; add new behavior there, not here.
 /** Illustrative infrastructure only: no biological parameters or swimming solver. */
 export type Vec3 = { x: number; y: number; z: number };
 export type Entity = { id: number; position: Vec3; velocity: Vec3 };

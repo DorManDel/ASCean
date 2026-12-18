@@ -67,7 +67,7 @@ test('snapshot continuation preserves allocator, RNG, policies and observations'
   assert.deepEqual(restored.snapshot(),t.world.snapshot());
   const c={schema:1 as const,runId:'trial-42',tick:150,sequence:1,action:{type:'addFish' as const,position:{x:500,y:300,z:100},species:'forager' as const}};
   restored.command(c);t.world.command(c);assert.deepEqual(restored.snapshot(),t.world.snapshot());
-  for(const mutate of [(s:any)=>s.schema=2,(s:any)=>s.fish[0].heading.x=NaN,(s:any)=>s.foodInputG=100,(s:any)=>s.fish.push(s.fish[0]),(s:any)=>s.definition.habitat.kind='desert']){
+  for(const mutate of [(s:any)=>s.schemaVersion=3,(s:any)=>s.modelVersion="living-2",(s:any)=>s.fish[0].heading.x=NaN,(s:any)=>s.foodInputG=100,(s:any)=>s.fish.push(s.fish[0]),(s:any)=>s.definition.habitat.kind='desert']){
     const bad=restored.snapshot();mutate(bad);assert.throws(()=>LivingWorld.restore(bad));
   }
 });
@@ -106,7 +106,7 @@ test('meter compares same seeded fixture without claiming empirical validation',
   const rows=meter([42],600);assert.equal(rows.length,2);assert.equal(rows[1]!.metrics.reached,1);assert.equal(rows[0]!.mode,'reflection');assert.equal(rows[1]!.cpuStatus,'measured');
 });
 test('committed trial fixture replays, and visible competitors change policy without hidden senses',()=>{
-  const result=JSON.parse(readFileSync('tests/fixtures/living-seed42.json','utf8'));
+  const result=JSON.parse(readFileSync('tests/fixtures/v1/living-seed42.json','utf8'));
   assert.equal(Trial.replay(result).world.metrics().reached,1);
   const f=new Trial().world.inspect(1)!;
   assert.equal(policy(f,[{id:2,kind:'fish',position:{x:170,y:250,z:150},distanceCm:20,channel:'vision'}]).goal,'avoid visible neighbor');
