@@ -1,0 +1,5 @@
+# ASCean | Claude Code
+@AGENTS.md
+
+Read docs/ai/START_HERE.md first. Before implementing, refresh refs, pin a base SHA, inspect prior PRs, run existing checks and agree scope. Do not rebuild existing PRs. Use task branches and small draft PRs; never merge, deploy, push main/development, delete branches, or edit other repos without Dor's approval.
+Use simple English TypeScript, clear names, explicit units, small pure functions and composition. Explain invariants, avoid speculative abstraction and duplicate logic. One authoritative World; lab and ocean share packages. Preserve approved original anatomy UI and DeepGlass; no simplified replacement. Label illustrative vs calibrated science. Use /ascean-reconcile, /ascean-mechanic, /ascean-review, /ascean-handoff. Skills do not authorize changes. Record concise SHA-linked checkpoints; never expose private PCM context in public Git. First session is read-only review and plan (prompts/CLAUDE_FIRST_SESSION.md).
