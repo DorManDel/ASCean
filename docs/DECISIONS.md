@@ -67,3 +67,11 @@ SwimmingIndividuals source audit: upstream src/create.jl declares 39 per-agent n
 ## Living V1 implementation proposal — 2026-11-15
 
 Owner task authorizes a causal Living Fish/Food slice and a draft PR to `development`, following A-004–007, A-011–013, A-016–023. [Living V1](LIVING_V1.md) records the experimental tank, synthetic species, vision/steering/contact assumptions and recorder limits. These implementation choices remain **PROVISIONAL / illustrative** pending review; no scientific O/P decision or earlier proposed ADR is silently accepted. Adaptive tiers remain design-only. The separate Research Factory is not rebuilt or coupled to runtime.
+
+## 2026-12-18 — R2 owner decisions (Dor)
+
+| ID | State | Decision | Reason |
+|---|---|---|---|
+| A-024 | ACCEPTED | `LivingWorld` is the single authoritative engine. Legacy World (`site/shared/world-prototype.mjs`) and M0 World (`packages/core/src/index.ts`) stay as frozen, labeled references; not deleted | One World; keep useful reference behavior and routes |
+| A-025 | ACCEPTED | R2 direction including E-001–E-004 (PR #8) and a versioned snapshot migration | Stable identity and storage before new mechanics |
+| R2-001 | PROPOSED (implementation) | Safe-integer EntityId, generational slot table, dense Swap-and-Pop storage, update order = ascending EntityId, snapshot schema 2 with separate `schemaVersion`/`modelVersion`, explicit V1 migration. See [ADR R2-001](decisions/ADR-R2-001-identity-storage-snapshot.md) | Implements E-003 without changing simulated outcomes; awaits review |
