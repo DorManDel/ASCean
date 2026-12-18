@@ -366,7 +366,8 @@ export class LivingWorld {
     // Conservative swept-sphere stop: no tunneling, but bodies can jam.
     // Not a calibrated contact-force or hydrodynamic model; contact is not injury.
     const hitsObstacle = s.obstacles.some(o => segmentDistance(before, next, o.position) < o.radiusCm + FISH_RADIUS_CM);
-    const hitsFish = s.fish.some(other => other.id !== f.id && segmentDistance(before, next, other.position) < FISH_CONTACT_CM);
+    // `!hitsObstacle &&` keeps the original short-circuit: skip the fish scan once an obstacle already stops us.
+    const hitsFish = !hitsObstacle && s.fish.some(other => other.id !== f.id && segmentDistance(before, next, other.position) < FISH_CONTACT_CM);
     if (hitsObstacle || hitsFish) {
       next = before;
       contact = true;

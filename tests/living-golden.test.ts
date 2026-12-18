@@ -20,6 +20,8 @@ type Scenario = {
   habitat: string;
   motion: 'steering' | 'reflection';
   ticks: number;
+  species?: 'forager' | 'cruiser';
+  turbidity?: number;
   // Commands keyed by the tick at which they are issued.
   script: Record<number, Action[]>;
 };
@@ -70,6 +72,7 @@ const SCENARIOS: Scenario[] = [
   {
     name: 'brackish cruisers in low light',
     seed: 31337, count: 5, habitat: 'brackish', motion: 'steering', ticks: 600,
+    species: 'cruiser', turbidity: 1.5,
     script: { 0: [{ type: 'addFood', position: { x: 200, y: 100, z: 60 }, quantityG: 1 }] },
   },
 ];
@@ -77,8 +80,8 @@ const SCENARIOS: Scenario[] = [
 function run(scenario: Scenario): Trial {
   const fixture = definition(scenario.seed, scenario.count, scenario.habitat);
   fixture.motion = scenario.motion;
-  if (scenario.name.includes('cruisers')) fixture.species = 'cruiser';
-  if (scenario.name.includes('low light')) fixture.habitat.turbidity = 1.5;
+  if (scenario.species) fixture.species = scenario.species;
+  if (scenario.turbidity !== undefined) fixture.habitat.turbidity = scenario.turbidity;
   const trial = new Trial(fixture);
   for (let tick = 0; tick <= scenario.ticks; tick++) {
     for (const action of scenario.script[tick] ?? []) trial.command(action);
@@ -114,8 +117,12 @@ test('golden scenarios exercise ingestion, contact and conservation', () => {
     const metrics = run(scenario).world.metrics();
     assert.ok(Math.abs(metrics.foodBalanceErrorG) < 1e-9, `${scenario.name}: food ledger`);
   }
+  // Scenario 0 has ten fish and an obstacle: recorded baseline is 3 fish fed and 228 contact stops.
   const busy = run(SCENARIOS[0]!).world.metrics();
   assert.ok(busy.reached > 0, 'at least one fish ingests food');
+  assert.ok(busy.collisions > 0, 'swept contact stops occur');
+  const contacts = run(SCENARIOS[0]!).world.snapshot().events.filter(e => e.type === 'contact');
+  assert.ok(contacts.length > 0, 'contact events are logged');
 });
 
 // Prints current fingerprints so a deliberate model change can update EXPECTED.
