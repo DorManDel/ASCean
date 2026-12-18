@@ -38,7 +38,7 @@
 
 ## מה אני צריך ממך
 1. **סקירה של ה-PR.** סוקר עצמאי מוזמן לבדוק במיוחד את סעיפים D2, ‏D5 ו-D7 ב-ADR.
-2. **החלטה פתוחה אחת (D2):** ‏EntityId מיוצג כרגע כ-safe integer ‏(2^53), ולא כ-BigInt או כמחרוזת. ההמלצה שלי היא להשאיר כך. יש מסלול הרחבה מתועד אם יהיה צורך.
+2. **D2 אושר (2026-12-18):** ‏EntityId נשאר safe integer ‏(2^53), ולא BigInt או מחרוזת. יש מסלול הרחבה מתועד ב-ADR.
 3. ה-PR בנוי על #15. אם ענף ה-review fixes של #15 משתנה, אמזג אותו לכאן.
 
 ## המשך מוצע (כל סעיף בתוספת נפרדת)
@@ -68,4 +68,4 @@ What it adds:
 
 R1 golden hashes are unchanged, so behavior is bit-identical. Checks run: typecheck, 48 TS tests (21 new) plus 13 JS tests, build, and all browser smokes at desktop and 390 px. Benchmarks are at parity within ±5%, and no improvement is claimed.
 
-Open decision: EntityId stays a safe integer (recommended). Next steps: a Lab page on the real storage, ring buffers, hot SoA after a benchmark, and Field Dictionary/Blueprint work after scope approval. No merge or deploy.
+D2 accepted by Dor: EntityId stays a safe integer. Next steps: a Lab page on the real storage, ring buffers, hot SoA after a benchmark, and Field Dictionary/Blueprint work after scope approval. No merge or deploy.

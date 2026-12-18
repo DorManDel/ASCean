@@ -23,6 +23,8 @@ E-003 asks for stable EntityIDs, generational handles, a free list, dense storag
 `LivingWorld` (`packages/core/src/living/`) is the only engine that new behavior goes into. Legacy `site/shared/world-prototype.mjs` and the M0 `World` in `packages/core/src/index.ts` are **frozen references**. Their code, routes, pages and tests are kept unchanged, apart from a header comment and one visible label on the M0 foundation page.
 
 ### D2. EntityId representation
+**ACCEPTED by Dor, 2026-12-18.**
+
 EntityId is conceptually uint64 (E-003). In R2 it is a **JS safe integer in [1, 2^53 − 1]**, serialized as a JSON number.
 
 - *Why:* it keeps the existing command, log and observation formats and the R1 golden hashes, avoids BigInt in hot loops, and JSON has no BigInt type. At one million spawns per second, 2^53 ids last about 285 years.
