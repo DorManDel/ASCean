@@ -32,10 +32,13 @@
 
 **לא נבדק:** טלפונים פיזיים, מנועי JS שאינם V8, פרופיילינג ביצועים מעבר ל-meter הקיים, ונגישות.
 
-## מה אני צריך ממך (החלטות פתוחות)
-1. **סקירה של PR #15.** האם לאשר אותו כבסיס להמשך? ‏PR #15 ממוזג ל-#7 ולא ל-`main`. מיזוג או שילוב בין ענפים דורשים את האישור שלך.
-2. **World אחד או שלושה.** בריפו יש שלושה מימושים: legacy JS‏ (`site/shared/world-prototype.mjs`), ‏M0 TS‏ (`packages/core/src/index.ts`) ו-`LivingWorld`. **ההמלצה שלי:** להגדיר את `LivingWorld` כמנוע הסמכותי היחיד, ולהקפיא את שני האחרים כדפי ייחוס מסומנים.
-3. **אישור ל-R2.** הכוונה היא לאחד את M0 לתוך `LivingWorld` יחד עם החלטות הזהות והאחסון E-001–E-004 מ-#8. המהלך משנה את סכמת ה-snapshot, ולכן דורש אישור מפורש.
+## החלטות של דור (2026-12-18)
+1. `LivingWorld` יהיה המנוע הסמכותי היחיד. ה-World הישן (legacy) וה-World של M0 נשארים כדפי ייחוס קפואים ומסומנים. לא מוחקים אותם ולא מאבדים את הפונקציונליות השימושית שלהם.
+2. כיוון R2 מאושר, כולל החלטות E-001–E-004 ו-migration מגורסה של snapshot.
+3. R2 יפותח בהדרגה בענף נפרד, בסדר הזה: ADR וחוזה migration, אחר כך ניהול זהויות, handles דוריים, אחסון ובדיקות.
+
+## מה עוד פתוח
+- PR #15: כל הערות הסקירה הקטנות טופלו, וה-CI ירוק. מיזוג רק באישור מפורש של דור.
 
 ## הערות מהסקירה שנדחו ל-R2
 - הוולידציה של וקטורי מהירות ב-snapshot בודקת שיש שלושה ערכים, אבל לא שהמפתחות הם `x`/`y`/`z`. זו בעיה שהייתה קיימת כבר ב-#7, לא רגרסיה של PR #15. היא תטופל יחד עם ה-migration של הסכמה, עם בדיקת import שנדחה.
@@ -63,4 +66,4 @@
 ---
 
 ## English summary
-R1 Living Ocean (Claude). Branch `feature/claude-living-ocean-r1`. Draft PR #15 targets `feature/living-ocean-v1` (#7) at base `355ed60`. Head `bdb3e50`, CI green, mergeable. No model change: #7 already met every R1 gate. This PR adds a golden determinism test (`39ad4b8`), a bit-identical readability rewrite of the living core (`3d80681`) and `docs/LIVING_R1.md` (`bdb3e50`). Local runs: typecheck, 40 tests, build, 4 browser smokes at desktop and 390 px. Not tested: physical phones, non-V8 engines, profiling. Open owner decisions: approve PR #15; make LivingWorld the single authoritative World (recommended); approve R2 identity/storage migration (E-001–E-004, snapshot schema change). Next: R2 World unification, Lab source excerpts, digestion/waste spec. No merge, deploy or PCM write.
+R1 Living Ocean (Claude). Branch `feature/claude-living-ocean-r1`. Draft PR #15 targets `feature/living-ocean-v1` (#7) at base `355ed60`. Head `bdb3e50`, CI green, mergeable. No model change: #7 already met every R1 gate. This PR adds a golden determinism test (`39ad4b8`), a bit-identical readability rewrite of the living core (`3d80681`) and `docs/LIVING_R1.md` (`bdb3e50`). Local runs: typecheck, 40 tests, build, 4 browser smokes at desktop and 390 px. Not tested: physical phones, non-V8 engines, profiling. Owner decisions 2026-12-18: LivingWorld is the single authoritative engine; legacy and M0 are frozen labeled references; R2 (E-001–E-004, versioned snapshot migration) is approved and will be built incrementally on a separate branch. PR #15: all small review findings resolved; merge needs explicit approval. Next: R2 World unification, Lab source excerpts, digestion/waste spec. No merge, deploy or PCM write.

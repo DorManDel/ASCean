@@ -45,6 +45,8 @@ Pause and step: `Trial.step()` advances exactly one tick of 1/30 s. `advance(sec
 - Fish are processed in a fixed order, so a later fish sees earlier fish's new positions during contact checks. This is deterministic but order-dependent.
 - Species, vision, hunger and ingestion rate are illustrative. There is no digestion, energy, growth or calibrated contact model.
 
-## Architecture challenge (decision for the owner, not acted on)
+## Architecture decision (owner decided 2026-12-18)
 
 The repository has three World implementations: the legacy JS `site/shared/world-prototype.mjs` (for `/ocean/`, `/lab/`), the M0 TS `World` in `packages/core/src/index.ts` (for `/…/foundation/`) and `LivingWorld` (for `/…/living/`). The rule is "one authoritative World". The Living routes satisfy it, but the repository as a whole does not. Recommendation: name `LivingWorld` the authoritative engine. Keep M0 and legacy as frozen, labeled reference baselines with no new features. Fold M0's useful parts (the fixed-clock Runner and the reflection oracle test) into the living package during R2, alongside the E-001–E-004 identity/storage migration from #8. That migration changes the snapshot schema, so it needs owner approval.
+
+**Owner decision (Dor, 2026-12-18):** LivingWorld becomes the single authoritative engine. Legacy and M0 Worlds stay as frozen, labeled references; they are not deleted and their useful functionality is preserved. R2 direction is approved, including E-001–E-004 and a versioned snapshot migration. R2 is developed incrementally on a separate feature branch: ADR and migration contract first, then identity management, generational handles, storage and tests. Schema version is distinct from model version. No merge or deployment without explicit approval.
