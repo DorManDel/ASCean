@@ -201,20 +201,19 @@ export class LivingWorld {
     return this.#s.rng / 4294967296;
   }
 
-  /** Stable monotonic IDs shared by all entity kinds; never reused. */
-  #nextId() {
-    return this.#s.entities.issueEntityId();
-  }
+  // Stable monotonic IDs shared by all entity kinds are issued by EntityStorage.create,
+  // atomically with slot allocation, and are never reused.
 
   #addFish(position: Vec3, species: 'forager' | 'cruiser') {
-    this.#s.entities.add('fish', this.#newFish(position, species));
+    this.#s.entities.create('fish', id => this.#newFish(id, position, species));
   }
 
-  #newFish(position: Vec3, species: 'forager' | 'cruiser'): Fish {
+  /** The heading draw consumes one PRNG value; the id does not touch the PRNG. */
+  #newFish(id: EntityId, position: Vec3, species: 'forager' | 'cruiser'): Fish {
     const heading = unit({ x: 1, y: (this.#random() - 0.5) * 0.08, z: 0 });
     // Field order is part of the serialized snapshot; keep it stable.
     return {
-      id: this.#nextId(), species, habitatKind: this.#s.definition.habitat.kind,
+      id, species, habitatKind: this.#s.definition.habitat.kind,
       position: { ...position }, heading, desired: { ...heading },
       swimVelocity: ZERO(), waterDrift: ZERO(), worldVelocity: ZERO(),
       gutG: 0, structuralG: STRUCTURAL_G, reserveG: RESERVE_G, capacityG: GUT_CAPACITY_G,
@@ -290,7 +289,7 @@ export class LivingWorld {
         validatePosition(a.position);
         requireValue(finite(a.quantityG, 0.001, 100), 'Invalid food grams');
         this.#requireFreeSpace(a.position, 0);
-        s.entities.add('food', { id: this.#nextId(), position: a.position, quantityG: a.quantityG, kind: 'pellet' });
+        s.entities.create('food', id => ({ id, position: a.position, quantityG: a.quantityG, kind: 'pellet' }));
         s.foodInputG += a.quantityG;
         return;
       case 'addFish':
@@ -304,7 +303,7 @@ export class LivingWorld {
         validatePosition(a.position, a.radiusCm);
         this.#requireFreeSpace(a.position, a.radiusCm);
         requireValue(!s.entities.dense('food').some(f => distance(f.position, a.position) <= a.radiusCm), 'Obstacle overlaps food');
-        s.entities.add('obstacle', { id: this.#nextId(), position: a.position, radiusCm: a.radiusCm });
+        s.entities.create('obstacle', id => ({ id, position: a.position, radiusCm: a.radiusCm }));
         return;
     }
     throw Error('Unknown command');

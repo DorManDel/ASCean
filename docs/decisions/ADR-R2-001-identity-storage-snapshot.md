@@ -35,7 +35,8 @@ EntityId is conceptually uint64 (E-003). In R2 it is a **JS safe integer in [1, 
 `Handle = { slot: uint32, generation: uint32 }`, implemented in `identity.ts` (`SlotTable`).
 
 - Generations start at 1, so a zeroed handle never resolves. Releasing a slot bumps its generation.
-- A slot that would need a generation past `0xFFFFFFFF` is **retired**: it is never reused and never wrapped.
+- A slot released at generation `0xFFFFFFFE` becomes free at `0xFFFFFFFF` (LAST_GENERATION) and gets one final allocation there. Released at LAST_GENERATION, it is **retired**: it leaves the free list and is never reused or wrapped. The runtime, the validator and the tests use this one rule (review fix).
+- **Ids are single-use.** `SlotTable.allocate` issues the EntityId itself, and `EntityStorage.create(kind, id => record)` is atomic. All checks run before any state changes, so a rejected create leaves identity, dense storage and update order unchanged and does not consume an id. No API accepts a caller-supplied id outside `restore` (review fix).
 - The free list is a LIFO stack.
 - Handles are runtime references for engine code and tools. **Commands, logs, observations and saved files keep using EntityId.**
 
@@ -72,9 +73,10 @@ foodInputG, foodOutputG, events, observations, discardedEvents, discardedObserva
 | Function | Contract |
 |---|---|
 | `migrateSnapshot(x)` | Reads schemas 1 and 2. Applies pure steps in order up to the current schema, then runs the full current validator. Rejects unknown schemas or models. |
-| `migrateV1ToV2(v1)` | Pure. Live entities get slots 0..n−1 in ascending id order at generation 1, with an empty free list. `nextId` becomes `identity.nextEntityId`. Everything else is copied unchanged. |
+| `migrateV1ToV2(v1)` | Pure. Live entities get slots 0..n−1 in ascending id order at generation 1, with an empty free list. `nextId` becomes `identity.nextEntityId`. Everything else is copied unchanged. Arrays that are not in ascending id order are **rejected**, not sorted, because sorting could change outcomes under the same `modelVersion` (review fix). |
 | `projectToV1(v2)` | A read-only V1 view, field-for-field in V1 order. It is used only to compare against R1 evidence. It is not a save format. |
-| `migrateTrial(x)` | Turns a schema-1 trial into a schema-2 trial (`migratedFrom: 1`) and returns the original V1 final state for comparison. |
+| `planV1TrialReplay(x)` | Builds a replay plan for a schema-1 trial: the migrated initial state, the commands, the metrics and the original V1 final state. It is deliberately **not** an `ExperimentResult`, because a schema-2 final state can only come from replaying the commands (review fix). |
+| `convertTrialToV2(x)` | The public conversion: `Trial.replay(x).result()`. The output is a canonical, self-contained schema-2 trial whose final identity table reflects the replayed slot history. It replays natively with exact state and metrics. |
 | `LivingWorld.restore` | Accepts schema 2 only. A schema-1 input fails with "must be migrated explicitly". |
 | `Trial.replay` | Migrates schema-1 trials explicitly, replays them, and requires `projectToV1(replayed) === v1.final` byte for byte. V1 never recorded slots, so slot layout after removals may legitimately differ, but V1-visible state may not. |
 
@@ -129,9 +131,12 @@ The code is in `identity.ts`, `storage.ts`, `snapshot-migration.ts`, plus change
 ## 6. Validation (stage 6)
 
 - The **R1 golden hashes are unchanged.** `tests/living-golden.test.ts` hashes `projectToV1(snapshot)`, so the schema-2 runtime is bit-identical to R1 in all five scenarios, including replay.
-- `tests/living-identity.test.ts` (21 tests) covers:
+- `tests/living-identity.test.ts` (26 tests) covers:
   - stale handles and slot reuse
   - a LIFO free list
+  - single-use ids, and a rejected create that leaves all state unchanged
+  - generation max−1 → max → retired, across snapshot and restore
+  - slot accessor bounds
   - forged and zeroed handles
   - generation retirement
   - identity validation
@@ -140,7 +145,8 @@ The code is in `identity.ts`, `storage.ts`, `snapshot-migration.ts`, plus change
   - handle survival across restore
   - physical-order independence
   - V1 migration and V1 continuation, including JSON and CSV trial reopen and re-export
-  - V1 trials with removals
+  - V1 trials with removals and slot reuse converting to canonical V2 that replays natively from JSON and CSV
+  - rejection of non-canonical V1 order
   - the schema/model split
   - malformed velocity keys
   - corrupted V2 identity

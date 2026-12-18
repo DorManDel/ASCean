@@ -36,12 +36,17 @@ class DenseStore<T extends Identified> {
   /** EntityIds of this kind in update order (ascending). */
   readonly order: EntityId[] = [];
 
+  /** Throw unless `id` may be appended to update order. Callers check this before mutating anything. */
+  requireAppendable(id: EntityId) {
+    // Ids are issued monotonically, so a new id belongs at the end of update order.
+    // Restore inserts in ascending order as well; anything else is rejected.
+    check(this.order.length === 0 || this.order[this.order.length - 1]! < id, 'Update order must stay ascending');
+  }
+
   push(record: T, slot: number) {
+    this.requireAppendable(record.id);
     this.records.push(record);
     this.slotOf.push(slot);
-    // Ids are issued monotonically, so a new id belongs at the end of update order.
-    // Restore inserts in ascending order as well; anything else is a bug.
-    check(this.order.length === 0 || this.order[this.order.length - 1]! < record.id, 'Update order must stay ascending');
     this.order.push(record.id);
     return this.records.length - 1;
   }
@@ -98,16 +103,24 @@ export class EntityStorage<Fish extends Identified, Food extends Identified, Obs
   get size() { return this.#byId.size; }
   count(kind: EntityKind) { return this.#stores[kind].records.length; }
 
-  /** Reserve an id before the record is built (records carry their own id). */
-  issueEntityId() { return this.#slots.issueEntityId(); }
-
-  add<K extends EntityKind>(kind: K, record: KindRecord<K, Fish, Food, Obstacle>): Handle {
-    check(!this.#byId.has(record.id), 'Duplicate entity id');
+  /**
+   * Create one entity atomically: the next EntityId is passed to `build`, and only
+   * after `build` returns a record carrying exactly that id is anything committed.
+   * If `build` throws or returns a wrong id, identity, dense storage and update order
+   * are unchanged and the id is not consumed. Ids are never supplied by callers, so
+   * an issued or removed id cannot be bound again.
+   */
+  create<K extends EntityKind>(kind: K, build: (id: EntityId) => KindRecord<K, Fish, Food, Obstacle>): Handle {
+    this.#slots.requireIdAvailable();
+    const id = this.#slots.nextEntityId;
+    const record = build(id);
+    check(record && record.id === id, 'Record must carry the issued entity id');
     const store = this.#store(kind);
-    const index = store.records.length;
-    const handle = this.#slots.allocate(record.id, index);
+    store.requireAppendable(id);
+    const { id: issued, handle } = this.#slots.allocate(store.records.length);
+    check(issued === id, 'Identity allocator moved during create'); // build must not create entities
     store.push(record, handle.slot);
-    this.#byId.set(record.id, { kind, handle });
+    this.#byId.set(id, { kind, handle });
     return handle;
   }
 

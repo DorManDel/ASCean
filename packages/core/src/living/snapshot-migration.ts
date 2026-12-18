@@ -12,7 +12,13 @@
 // projectToV1 is the reverse direction, but only as a read-only view for
 // comparison: it is how the R1 golden hashes and V1 trial files are checked
 // bit-for-bit against the schema-2 runtime. It drops the identity table.
-import type { SnapshotV1, Snapshot, ExperimentResultV1, ExperimentResult, Fish, Food, Obstacle } from './contracts';
+//
+// Trials are different from snapshots: a schema-2 trial's final identity table
+// records slot history (removals, reuse) that a V1 file never stored. So a V1
+// trial is never converted field by field into an ExperimentResult. It is turned
+// into a replay plan (planV1TrialReplay), replayed, and the canonical schema-2
+// record is exported from the replayed trial (convertTrialToV2 in trial.ts).
+import type { SnapshotV1, Snapshot, ExperimentResultV1, Fish, Food, Obstacle, UserCommand, Metrics } from './contracts';
 import type { IdentitySnapshot, SlotRecord } from './identity';
 import { FIRST_GENERATION } from './identity';
 import { LivingWorld, requireValue, MODEL_VERSION, SNAPSHOT_SCHEMA_VERSION } from './world';
@@ -40,15 +46,23 @@ export function snapshotSchemaOf(input: unknown): number | undefined {
  * FIRST_GENERATION, with an empty free list. `nextId` becomes
  * `identity.nextEntityId`, so no id is ever reissued.
  * Entities, logs, PRNG state, ticks and sequence are copied unchanged.
+ *
+ * Order: the V1 runtime simulated in array order, and schema 2 simulates in
+ * ascending EntityId. They agree for every file the V1 runtime wrote. A V1 file
+ * whose arrays are not ascending is rejected rather than sorted, because sorting
+ * could change simulated outcomes while keeping the same modelVersion.
  */
 export function migrateV1ToV2(v1: SnapshotV1): Snapshot {
   requireValue(v1 && v1.schema === 1, 'Not a schema-1 snapshot');
   requireValue(KNOWN_MODELS.includes(v1.model), 'Unsupported model version; models are never upgraded silently');
   requireValue(Array.isArray(v1.fish) && Array.isArray(v1.food) && Array.isArray(v1.obstacles), 'Invalid entities');
-  const byId = <T extends { id: number }>(list: T[]) => [...list].sort((a, b) => a.id - b.id);
-  const fish = byId(v1.fish);
-  const food = byId(v1.food);
-  const obstacles = byId(v1.obstacles);
+  for (const list of [v1.fish, v1.food, v1.obstacles] as { id: number }[][]) {
+    requireValue(
+      list.every((e, i) => i === 0 || list[i - 1]!.id < e.id),
+      'V1 migration: entity arrays are not in ascending id order; refusing to reorder because it could change outcomes',
+    );
+  }
+  const { fish, food, obstacles } = v1;
   const allIds = [...fish, ...food, ...obstacles].map(e => e.id).sort((a, b) => a - b);
   const slots: SlotRecord[] = allIds.map(entityId => ({ generation: FIRST_GENERATION, entityId }));
   const identity: IdentitySnapshot = { nextEntityId: v1.nextId, slots, freeSlots: [] };
@@ -96,23 +110,31 @@ export function projectToV1(s: Snapshot): SnapshotV1 {
   });
 }
 
-/** Schema-1 trial record → schema-2 record whose snapshots are migrated. Commands are unchanged. */
-export function migrateTrial(input: unknown): { result: ExperimentResult; v1Final?: SnapshotV1 } {
-  const r = input as ExperimentResultV1 | ExperimentResult;
-  requireValue(r && (r.schema === 1 || r.schema === 2), 'Unsupported trial');
-  if (r.schema === 2) return { result: structuredClone(r) };
+/**
+ * How to replay a schema-1 trial on the schema-2 runtime. Deliberately NOT an
+ * ExperimentResult: it has no schema-2 final state, because that can only come
+ * from actually replaying the commands (see convertTrialToV2).
+ */
+export type V1TrialReplayPlan = {
+  /** Migrated initial state: the starting point for the replay. */
+  initial: Snapshot;
+  commands: UserCommand[];
+  /** The replayed final state must equal this byte for byte in the V1 view (projectToV1). */
+  v1Final: SnapshotV1;
+  metrics: Metrics;
+  note: string;
+};
+
+/** Build the replay plan for a schema-1 trial. Validates both V1 snapshots through migration. */
+export function planV1TrialReplay(input: unknown): V1TrialReplayPlan {
+  const r = input as ExperimentResultV1;
+  requireValue(r && r.schema === 1 && Array.isArray(r.commands), 'Not a schema-1 trial');
+  migrateSnapshot(r.final); // reject an invalid V1 final before spending a replay on it
   return {
-    result: {
-      schema: 2,
-      initial: migrateSnapshot(r.initial),
-      commands: structuredClone(r.commands),
-      final: migrateSnapshot(r.final),
-      metrics: structuredClone(r.metrics),
-      note: r.note,
-      migratedFrom: 1,
-    },
-    // V1 has no slot table, so a replayed V2 world is compared with the original V1 final
-    // through projectToV1 (slot assignment after removals legitimately differs).
+    initial: migrateSnapshot(r.initial),
+    commands: structuredClone(r.commands),
     v1Final: structuredClone(r.final),
+    metrics: structuredClone(r.metrics),
+    note: r.note,
   };
 }

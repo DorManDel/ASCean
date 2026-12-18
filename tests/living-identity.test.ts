@@ -4,21 +4,30 @@
 // (retire, never wrap), Swap-and-Pop mapping, update order vs physical order,
 // handle survival across save/restore, explicit V1 → V2 migration, and the
 // separation of snapshot schema version from model version.
+// Review fixes (PR #16 review 6408969254): single-use atomic id allocation,
+// generation max-1/max round trip, canonical V2 conversion of V1 trials with
+// removals, rejection of non-canonical V1 order, slot bounds.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
   SlotTable, EntityStorage, LivingWorld, Trial, definition, LAST_GENERATION, FIRST_GENERATION,
-  migrateSnapshot, migrateV1ToV2, migrateTrial, projectToV1, validateIdentity, parseTrial, exportCsv,
+  migrateSnapshot, migrateV1ToV2, planV1TrialReplay, projectToV1, validateIdentity, parseTrial, exportCsv, convertTrialToV2,
   type Handle, type SnapshotV1, type Snapshot, type ExperimentResultV1,
 } from '../packages/core/src/living/index';
 
 type Rec = { id: number; tag: string };
 const newStorage = () => new EntityStorage<Rec, Rec, Rec>();
-const addRec = (s: EntityStorage<Rec, Rec, Rec>, kind: 'fish' | 'food' | 'obstacle', tag = '') => {
-  const id = s.issueEntityId();
-  return { id, handle: s.add(kind, { id, tag: tag || `${kind}-${id}` }) };
+const addRec = (s: EntityStorage<Rec, Rec, Rec>, kind: 'fish' | 'food' | 'obstacle') => {
+  let id = 0;
+  const handle = s.create(kind, issued => ({ id: (id = issued), tag: `${kind}-${issued}` }));
+  return { id, handle };
 };
+const storageState = (s: EntityStorage<Rec, Rec, Rec>) => JSON.stringify({
+  identity: s.identitySnapshot(), size: s.size, next: s.nextEntityId,
+  order: (['fish', 'food', 'obstacle'] as const).map(k => s.ordered(k).map(r => r.id)),
+  dense: (['fish', 'food', 'obstacle'] as const).map(k => s.dense(k).map(r => r.id)),
+});
 
 /** Deterministic LCG for property tests (same constants as the world PRNG). */
 function lcg(seed: number) {
@@ -32,14 +41,14 @@ function lcg(seed: number) {
 
 test('released handle is stale; reused slot gets a new generation and the old handle stays stale', () => {
   const t = new SlotTable();
-  const a = t.allocate(t.issueEntityId(), 0);
+  const a = t.allocate(0).handle;
   assert.deepEqual(a, { slot: 0, generation: FIRST_GENERATION });
   assert.ok(t.isLive(a));
   t.release(a);
   assert.equal(t.isLive(a), false);
   assert.equal(t.entityIdOf(a), undefined);
   assert.throws(() => t.release(a), /Stale/);
-  const b = t.allocate(t.issueEntityId(), 0);
+  const b = t.allocate(0).handle;
   assert.equal(b.slot, a.slot, 'free slot is reused');
   assert.equal(b.generation, a.generation + 1, 'generation bumped on reuse');
   assert.equal(t.isLive(a), false, 'old handle never resolves to the new entity');
@@ -48,17 +57,17 @@ test('released handle is stale; reused slot gets a new generation and the old ha
 
 test('free list is a stack: most recently freed slot is reused first', () => {
   const t = new SlotTable();
-  const h = [0, 1, 2, 3].map(i => t.allocate(t.issueEntityId(), i));
+  const h = [0, 1, 2, 3].map(i => t.allocate(i).handle);
   t.release(h[1]!);
   t.release(h[3]!);
-  assert.equal(t.allocate(t.issueEntityId(), 0).slot, 3);
-  assert.equal(t.allocate(t.issueEntityId(), 0).slot, 1);
-  assert.equal(t.allocate(t.issueEntityId(), 0).slot, 4, 'empty free list grows the table');
+  assert.equal(t.allocate(0).handle.slot, 3);
+  assert.equal(t.allocate(0).handle.slot, 1);
+  assert.equal(t.allocate(0).handle.slot, 4, 'empty free list grows the table');
 });
 
 test('zeroed, forged and out-of-range handles never resolve', () => {
   const t = new SlotTable();
-  t.allocate(t.issueEntityId(), 0);
+  t.allocate(0);
   for (const h of [{ slot: 0, generation: 0 }, { slot: 1, generation: 1 }, { slot: -1, generation: 1 }, { slot: 0.5, generation: 1 },
     { slot: 0, generation: 2 }, { slot: 0, generation: 2 ** 32 }, undefined] as (Handle | undefined)[]) {
     assert.equal(t.isLive(h), false, JSON.stringify(h));
@@ -71,11 +80,78 @@ test('a slot whose generation is exhausted is retired, never wrapped', () => {
   t.release(old);
   assert.equal(t.isLive(old), false);
   assert.equal(t.isLive({ slot: 0, generation: 0 }), false);
-  const next = t.allocate(t.issueEntityId(), 0);
+  const next = t.allocate(0).handle;
   assert.equal(next.slot, 1, 'retired slot is not reused');
   const snap = t.toSnapshot();
   assert.deepEqual(snap.freeSlots, []);
   assert.doesNotThrow(() => validateIdentity(snap), 'retired slot is a valid state');
+});
+
+test('generation max-1 → max → retired, with snapshot/restore at each step (review P1-2)', () => {
+  let t = SlotTable.fromSnapshot({ nextEntityId: 2, slots: [{ generation: LAST_GENERATION - 1, entityId: 1 }], freeSlots: [] });
+  const atMaxMinus1 = t.handleAt(0);
+  t.release(atMaxMinus1);
+  let snap = t.toSnapshot();
+  assert.deepEqual(snap.slots[0], { generation: LAST_GENERATION, entityId: null });
+  assert.deepEqual(snap.freeSlots, [0], 'released at max-1: free at max');
+  t = SlotTable.fromSnapshot(snap); // must validate
+  const { handle: atMax } = t.allocate(0);
+  assert.deepEqual(atMax, { slot: 0, generation: LAST_GENERATION }, 'one final allocation at max');
+  assert.equal(t.isLive(atMaxMinus1), false);
+  t = SlotTable.fromSnapshot(t.toSnapshot());
+  assert.ok(t.isLive(atMax), 'live handle at max survives restore');
+  t.release(atMax);
+  snap = t.toSnapshot();
+  assert.deepEqual(snap.slots[0], { generation: LAST_GENERATION, entityId: null }, 'never wrapped');
+  assert.deepEqual(snap.freeSlots, [], 'released at max: retired');
+  t = SlotTable.fromSnapshot(snap);
+  assert.equal(t.isLive(atMax), false);
+  assert.equal(t.allocate(0).handle.slot, 1, 'retired slot is never reused after restore');
+});
+
+test('slot accessors reject out-of-range and free slots (review P2)', () => {
+  const t = new SlotTable();
+  const { handle } = t.allocate(0);
+  for (const slot of [-1, 1, 99, 0.5, NaN]) {
+    assert.throws(() => t.moveDense(slot, 0), /slot/, String(slot));
+    assert.throws(() => t.handleAt(slot), /not live/, String(slot));
+  }
+  t.release(handle);
+  assert.throws(() => t.moveDense(0, 0));
+  assert.throws(() => t.handleAt(0));
+});
+
+test('ids are single-use: allocation issues the id itself, and removed ids are never rebound (review P1-1)', () => {
+  const t = new SlotTable();
+  const first = t.allocate(0);
+  t.release(first.handle);
+  const second = t.allocate(0);
+  assert.notEqual(second.id, first.id);
+  assert.equal(second.id, first.id + 1);
+  const s = newStorage();
+  const a = addRec(s, 'fish');
+  s.remove(a.id);
+  const b = addRec(s, 'fish');
+  assert.ok(b.id > a.id, 'storage never hands a removed id out again');
+  assert.equal(s.get('fish', a.id), undefined);
+});
+
+test('a rejected create leaves identity, dense storage and update order unchanged (review P1-1)', () => {
+  const s = newStorage();
+  addRec(s, 'fish');
+  addRec(s, 'food');
+  s.remove(1); // leave a free slot, so a rejected create must not consume it
+  const before = storageState(s);
+  assert.throws(() => s.create('fish', () => { throw Error('builder failed'); }), /builder failed/);
+  assert.equal(storageState(s), before);
+  assert.throws(() => s.create('fish', id => ({ id: id + 1, tag: 'wrong id' })), /issued entity id/);
+  assert.equal(storageState(s), before);
+  assert.throws(() => s.create('fish', () => ({ id: 2, tag: 'reused live id' })), /issued entity id/);
+  assert.equal(storageState(s), before);
+  assert.throws(() => s.create('fish', () => ({ id: 1, tag: 'reused removed id' })), /issued entity id/);
+  assert.equal(storageState(s), before);
+  // The next valid create gets the id that the rejected ones did not consume.
+  assert.equal(addRec(s, 'fish').id, 3);
 });
 
 test('identity validation rejects leaks, duplicates and impossible states', () => {
@@ -89,8 +165,10 @@ test('identity validation rejects leaks, duplicates and impossible states', () =
     ['id not yet issued', s => { s.slots[2].entityId = 4; }],
     ['same id in two slots', s => { s.slots[2].entityId = 1; }],
     ['extra key', s => { s.slots[0].dense = 0; }],
-    ['retired slot in free list', s => { s.slots[1].generation = LAST_GENERATION; }],
+    ['retired slot left out of free list at max-1', s => { s.freeSlots = []; s.slots[1].generation = LAST_GENERATION - 1; }],
   ];
+  // A free slot at LAST_GENERATION is valid: it gets one final allocation before retiring.
+  assert.doesNotThrow(() => validateIdentity({ ...structuredClone(ok), slots: [ok.slots[0]!, { generation: LAST_GENERATION, entityId: null }, ok.slots[2]!] }));
   for (const [name, mutate] of bad) {
     const s = structuredClone(ok);
     mutate(s);
@@ -170,7 +248,8 @@ test('property: random add/remove keeps handles, ids, dense map and update order
   });
   for (const [id, { handle }] of live) assert.equal(restored.resolve(handle)?.record.id, id);
   for (const h of dead) assert.equal(restored.isLive(h), false);
-  assert.equal(restored.issueEntityId(), s.issueEntityId(), 'allocator continues identically');
+  assert.equal(addRec(restored, 'food').id, addRec(s, 'food').id, 'allocator continues identically');
+  assert.equal(restored.nextEntityId, s.nextEntityId);
 });
 
 test('restore rejects entities without slots and slots without entities', () => {
@@ -298,20 +377,45 @@ test('V1 trial files (JSON and CSV) reopen through migration and re-export as sc
   assert.throws(() => Trial.replay(tampered), /mismatch/);
 });
 
-test('V1 trial with removals replays: slot layout may differ, V1 view must not', () => {
+test('V1 trial with removals and slot reuse converts to a canonical, natively replayable V2 trial (review P1-3)', () => {
   const t = new Trial(definition(2024, 4));
   t.command({ type: 'addFood', position: { x: 300, y: 260, z: 140 }, quantityG: 0.25 });
   for (let i = 0; i < 50; i++) t.step();
   t.command({ type: 'remove', id: 2 });
-  t.command({ type: 'addFish', position: { x: 700, y: 300, z: 200 }, species: 'cruiser' });
+  t.command({ type: 'addFish', position: { x: 700, y: 300, z: 200 }, species: 'cruiser' }); // reuses fish 2's slot
   for (let i = 0; i < 50; i++) t.step();
-  const v2 = t.result();
-  const v1: ExperimentResultV1 = { ...v2, schema: 1, initial: projectToV1(v2.initial), final: projectToV1(v2.final) };
-  delete (v1 as { migratedFrom?: unknown }).migratedFrom;
-  const { result, v1Final } = migrateTrial(v1);
-  assert.notDeepEqual(result.final.identity, v2.final.identity, 'naive V1 migration of the final state packs slots');
-  assert.ok(v1Final);
-  assert.doesNotThrow(() => Trial.replay(v1));
+  const native = t.result();
+  const v1: ExperimentResultV1 = { schema: 1, initial: projectToV1(native.initial), commands: native.commands, final: projectToV1(native.final), metrics: native.metrics, note: native.note };
+  // The replay plan has no schema-2 final: it is not an ExperimentResult.
+  const plan = planV1TrialReplay(v1);
+  assert.equal('final' in plan, false);
+  assert.equal(JSON.stringify(plan.v1Final), JSON.stringify(v1.final));
+  // Public conversion replays and exports, so slot history comes from the replay.
+  const converted = convertTrialToV2(v1);
+  assert.equal(converted.schema, 2);
+  assert.equal(converted.migratedFrom, 1);
+  assert.deepEqual(converted.final.identity, native.final.identity, 'slot history reconstructed by replay, not packed');
+  assert.equal(JSON.stringify(converted.final), JSON.stringify(native.final));
+  // Export → read → native replay must be exact, for JSON and CSV.
+  for (const text of [JSON.stringify(converted), exportCsv(converted)]) {
+    const replayed = Trial.replay(parseTrial(text));
+    assert.equal(JSON.stringify(replayed.world.snapshot()), JSON.stringify(converted.final));
+    assert.equal(JSON.stringify(replayed.world.metrics()), JSON.stringify(converted.metrics));
+  }
+});
+
+test('V1 snapshots with non-canonical entity order are rejected, not reordered (review P2)', () => {
+  const t = new Trial(definition(7, 3));
+  t.command({ type: 'addFood', position: { x: 340, y: 250, z: 150 }, quantityG: 0.3 });
+  t.command({ type: 'addFood', position: { x: 600, y: 120, z: 90 }, quantityG: 0.2 });
+  const v1 = projectToV1(t.world.snapshot());
+  for (const key of ['fish', 'food'] as const) {
+    const reordered = structuredClone(v1);
+    (reordered[key] as { id: number }[]).reverse();
+    assert.throws(() => migrateSnapshot(reordered), /ascending id order/, key);
+    assert.throws(() => migrateV1ToV2(reordered), /ascending id order/, key);
+  }
+  assert.doesNotThrow(() => migrateSnapshot(v1));
 });
 
 test('schema version and model version are checked separately', () => {
