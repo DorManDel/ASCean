@@ -11,7 +11,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { Trial, definition, type Action } from '../packages/core/src/living/index';
+import { Trial, definition, projectToV1, type Action } from '../packages/core/src/living/index';
 
 type Scenario = {
   name: string;
@@ -90,8 +90,12 @@ function run(scenario: Scenario): Trial {
   return trial;
 }
 
+// R2 (snapshot schema 2): the hashes below are the unchanged R1 hashes. They are
+// computed over the V1 view of the schema-2 snapshot (projectToV1), which rebuilds
+// the exact V1 JSON field by field. Passing proves the schema-2 runtime simulates
+// bit-identically to R1. Do not re-record these to make a test pass.
 function fingerprint(trial: Trial): string {
-  const text = JSON.stringify({ final: trial.world.snapshot(), metrics: trial.world.metrics() });
+  const text = JSON.stringify({ final: projectToV1(trial.world.snapshot()), metrics: trial.world.metrics() });
   return createHash('sha256').update(text).digest('hex');
 }
 

@@ -1,7 +1,8 @@
 // Trial: records user commands against a LivingWorld so a run can be exported and
 // replayed exactly. Wall-clock pacing lives here, outside deterministic state.
-import type { Action, ExperimentDefinition, ExperimentResult, Snapshot, UserCommand } from './contracts';
+import type { Action, ExperimentDefinition, ExperimentResult, Snapshot, SnapshotV1, UserCommand } from './contracts';
 import { LivingWorld, requireValue } from './world';
+import { planV1TrialReplay, projectToV1 } from './snapshot-migration';
 import { DT, definition } from './models';
 
 /** Commands beyond this are rejected rather than silently losing replay inputs. */
@@ -16,6 +17,8 @@ export class Trial {
   #world: LivingWorld;
   #initial: Snapshot;
   #commands: UserCommand[] = [];
+  /** Set when this trial was reopened from an older trial schema. */
+  #migratedFrom: 1 | undefined;
   paused = true;
   pauseOnIngest = false;
   /** Unspent wall time in seconds, always below one advance budget. */
@@ -74,15 +77,16 @@ export class Trial {
     return ticks;
   }
 
-  /** Versioned, self-contained record: initial state, ordered commands, final state, metrics. */
+  /** Versioned, self-contained record (schema 2): initial state, ordered commands, final state, metrics. */
   result(): ExperimentResult {
     return {
-      schema: 1,
+      schema: 2,
       initial: structuredClone(this.#initial),
       commands: structuredClone(this.#commands),
       final: this.#world.snapshot(),
       metrics: this.world.metrics(),
       note: 'Illustrative model; logs are bounded samples. Metrics describe modeled outcomes, not biological validation. Timings are not replay state.',
+      ...(this.#migratedFrom ? { migratedFrom: this.#migratedFrom } : {}),
     };
   }
 
@@ -90,16 +94,32 @@ export class Trial {
    * Rebuild a trial from its initial snapshot and recorded commands, then require the
    * complete final snapshot and metrics to match exactly (JSON string equality).
    * Returns the replayed trial, paused at the final tick. Throws on any mismatch.
+   *
+   * Schema-1 trial files are migrated explicitly (planV1TrialReplay). Their final state
+   * is compared in the V1 view (projectToV1), because V1 never recorded slots. The
+   * replayed trial's result() is then a canonical, self-contained schema-2 record.
    */
   static replay(input: unknown) {
-    const r = structuredClone(input) as ExperimentResult;
-    requireValue(r?.schema === 1 && Array.isArray(r.commands) && r.commands.length <= COMMAND_LIMIT, 'Unsupported trial');
+    const schema = (input as { schema?: unknown })?.schema;
+    requireValue(schema === 1 || schema === 2, 'Unsupported trial');
+    let r: Pick<ExperimentResult, 'initial' | 'commands' | 'metrics'> & { final?: Snapshot; migratedFrom?: 1 };
+    let v1Final: SnapshotV1 | undefined;
+    if (schema === 1) {
+      const plan = planV1TrialReplay(input);
+      r = { initial: plan.initial, commands: plan.commands, metrics: plan.metrics, migratedFrom: 1 };
+      v1Final = plan.v1Final;
+    } else {
+      r = structuredClone(input) as ExperimentResult;
+      LivingWorld.validate(r.final!);
+    }
+    requireValue(Array.isArray(r.commands) && r.commands.length <= COMMAND_LIMIT, 'Unsupported trial');
     LivingWorld.validate(r.initial);
-    LivingWorld.validate(r.final);
-    requireValue(r.final.tick >= r.initial.tick && r.final.tick - r.initial.tick <= REPLAY_TICK_LIMIT, `Replay limit ${REPLAY_TICK_LIMIT} ticks`);
+    const finalTick = v1Final ? v1Final.tick : r.final!.tick;
+    requireValue(finalTick >= r.initial.tick && finalTick - r.initial.tick <= REPLAY_TICK_LIMIT, `Replay limit ${REPLAY_TICK_LIMIT} ticks`);
     const t = new Trial(r.initial.definition);
     t.#world = LivingWorld.restore(r.initial);
     t.#initial = r.initial;
+    t.#migratedFrom = r.migratedFrom;
     let cursor = 0;
     while (true) {
       // Apply every command stamped for this tick, in recorded order, before stepping.
@@ -108,15 +128,26 @@ export class Trial {
         t.world.command(c);
         t.#commands.push(c);
       }
-      if (t.world.tick === r.final.tick) break;
+      if (t.world.tick === finalTick) break;
       requireValue(cursor === r.commands.length || r.commands[cursor]!.tick > t.world.tick, 'Commands not tick ordered');
       t.step();
     }
     requireValue(cursor === r.commands.length, 'Commands exceed final tick');
-    requireValue(JSON.stringify(t.world.snapshot()) === JSON.stringify(r.final), 'Replay mismatch: state, model or log changed');
+    const replayed = t.world.snapshot();
+    if (v1Final) requireValue(JSON.stringify(projectToV1(replayed)) === JSON.stringify(v1Final), 'Replay mismatch: state, model or log changed');
+    else requireValue(JSON.stringify(replayed) === JSON.stringify(r.final!), 'Replay mismatch: state, model or log changed');
     requireValue(JSON.stringify(t.world.metrics()) === JSON.stringify(r.metrics), 'Replay mismatch: reported outcomes changed');
     return t;
   }
+}
+
+/**
+ * Public conversion of any readable trial (schema 1 or 2) to a canonical schema-2
+ * record: replay it, then export from the replayed trial. The result is
+ * self-contained and replays natively with exact state and metrics.
+ */
+export function convertTrialToV2(input: unknown): ExperimentResult {
+  return Trial.replay(input).result();
 }
 
 const quote = (value: unknown) => `"${String(value).replaceAll('"', '""')}"`;

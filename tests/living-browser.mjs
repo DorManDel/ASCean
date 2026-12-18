@@ -16,11 +16,11 @@ try{
    assert.match(await page.locator('#clock').innerText(),/Paused/);assert.match(await page.locator('#inspect').innerText(),/Gut: 0\.020/);
    await page.locator('#replay').click();assert.match(await page.locator('#status').innerText(),/PASS/);
    const download=page.waitForEvent('download');await page.locator('#json').click();await(await download).saveAs(`test-results/trial-${width}.json`);
-   const exported=JSON.parse(await page.locator('#trialText').inputValue());assert.equal(exported.schema,1);assert.ok(exported.final.events.some(e=>e.type==='ingest'));
+   const exported=JSON.parse(await page.locator('#trialText').inputValue());assert.equal(exported.schema,2);assert.equal(exported.final.schemaVersion,2);assert.ok(exported.final.events.some(e=>e.type==='ingest'));
    await page.locator('#reset').click();await page.locator('#reopen').click();assert.match(await page.locator('#status').innerText(),/Reopened and replay verified/);
    const csvDownload=page.waitForEvent('download');await page.locator('#csv').click();await(await csvDownload).saveAs(`test-results/trial-${width}.csv`);await page.locator('#reset').click();await page.locator('#reopen').click();assert.match(await page.locator('#status').innerText(),/Reopened/);
-   // Loading a recorded fixture is explicit and must match authoritative replay.
-   await page.locator('#trialText').fill(readFileSync('tests/fixtures/living-seed42.json','utf8'));await page.locator('#reopen').click();assert.match(await page.locator('#clock').innerText(),/Tick 600/);
+   // Loading a recorded fixture is explicit and must match authoritative replay. The frozen V1 (schema-1) file goes through explicit migration.
+   await page.locator('#trialText').fill(readFileSync('tests/fixtures/v1/living-seed42.json','utf8'));await page.locator('#reopen').click();assert.match(await page.locator('#clock').innerText(),/Tick 600/);
    await page.locator('#scene').scrollIntoViewIfNeeded();await page.screenshot({path:`test-results/living-${route.startsWith('ocean')?'ocean':'lab'}-${width}.png`,fullPage:true});
    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+3),`Overflow ${route} ${width}`);
    for(const [count,habitat] of [['2','freshwater'],['10','deep marine'],['1','brackish']]){await page.locator('#count').selectOption(count);await page.locator('#habitat').selectOption(habitat);await page.locator('#run').click();await page.locator('#play').click();assert.match(await page.locator('#clock').innerText(),new RegExp(count+' fish'));}

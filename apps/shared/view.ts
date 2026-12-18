@@ -16,6 +16,7 @@ export function mount(root: HTMLElement, runner: Runner, title: string) {
     <div class="controls"><button id="save">Save snapshot</button><button id="restore">Restore snapshot</button><button id="compare">Check 60-tick replay</button></div>
     <label for="snapshot">Simulation state (JSON)</label><textarea id="snapshot" rows="8" spellcheck="false"></textarea><p id="message" role="status"></p></section>
     <details><summary>Source → Evidence → Interactive View → Test → Review → Publish</summary>
+    <p><strong>Frozen reference (ADR R2-001):</strong> LivingWorld (packages/core/src/living/) is the single authoritative engine; this M0 World is kept unchanged for comparison.</p>
     <p>Source: packages/core/src/index.ts. Decisions A-002–006, A-012; provisional implementation choices are recorded in docs/decisions/M0-IMPLEMENTATION.md. Evidence: deterministic regression tests, not scientific validation. Owner review and publication pending.</p>
     <p>Lab experiment: select the entity, single-step, observe all three coordinates; save, step and restore. The replay check compares complete snapshots at equal ticks. Browser timings below are measured; they exclude GPU cost and do not establish scaling capacity.</p></details>`;
   const el = <T extends HTMLElement>(id: string) => root.querySelector<T>(`#${id}`)!;
